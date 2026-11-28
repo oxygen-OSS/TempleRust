@@ -249,8 +249,6 @@ pub fn execute(line: &[u8]) {
         cmd_time();
     } else if cmd.eq_ignore_ascii_case("WHO") {
         cmd_who();
-    } else if cmd.eq_ignore_ascii_case("THEME") {
-        cmd_theme(arg);
     } else if cmd.eq_ignore_ascii_case("DOCTOGGLE") {
         let raw = doldoc::toggle_raw();
         term::print_str(if raw { "DolDoc: Raw\n" } else { "DolDoc: Formatted\n" });
@@ -386,7 +384,6 @@ fn cmd_fps(arg: &str) {
             term::print_num(term::fps_cap() as i64);
             term::print_str("\n");
             term::set_fg(term::theme_fg());
-            term::draw_panel_info();
         }
         Err(_) => {
             term::set_fg(term::LIGHT_RED);
@@ -521,7 +518,6 @@ fn cmd_cd(arg: &str) {
             term::set_fg(term::theme_fg());
         }
     }
-    term::status_bar();
 }
 
 pub fn cmd_type(arg: &str) {
@@ -617,20 +613,6 @@ fn cmd_play(arg: &str) {
     term::print_str("Playing music macro...\n");
     term::set_fg(term::theme_fg());
     sound::play(score, tsc_per_ms());
-}
-
-fn cmd_theme(arg: &str) {
-    if arg.eq_ignore_ascii_case("classic") || arg.eq_ignore_ascii_case("white") {
-        term::set_theme(term::Theme::Classic);
-    } else if arg.eq_ignore_ascii_case("blue") {
-        term::set_theme(term::Theme::Blue);
-    } else if arg.eq_ignore_ascii_case("dark") || arg.eq_ignore_ascii_case("black") {
-        term::set_theme(term::Theme::Dark);
-    } else {
-        term::set_fg(term::LIGHT_RED);
-        term::print_str("usage: Theme(\"classic\"); Theme(\"blue\"); Theme(\"dark\");\n");
-        term::set_fg(term::theme_fg());
-    }
 }
 
 fn cmd_who() {
@@ -806,7 +788,7 @@ const LIFE_H: usize = 25;
 pub fn demo_life() {
     term::clear();
     term::draw_text_at_colored(1, 0, "[ Conway's Game of Life - TempleOS ]", term::YELLOW, term::BROWN);
-    term::draw_text_at_colored(1, term::STATUS_ROW, "<SPACE>: Step   <R>: Randomize   <Q>: Exit", term::WHITE, term::DARK_GRAY);
+    term::draw_text_at_colored(1, term::APP_STATUS_ROW, "<SPACE>: Step   <R>: Randomize   <Q>: Exit", term::WHITE, term::DARK_GRAY);
 
     let mut grid = [[false; LIFE_W]; LIFE_H];
     let mut next = [[false; LIFE_W]; LIFE_H];
@@ -892,7 +874,6 @@ pub fn demo_life() {
     }
 
     term::clear();
-    term::status_bar();
 }
 
 // --- 16-COLOR GEOMETRIC GRAPHICS DEMO ---
@@ -901,7 +882,7 @@ pub fn demo_lines() {
     term::clear();
     let bg = term::theme_bg();
     term::draw_text_at_colored(1, 0, "[ TempleOS 16-Color Graphics Demo ]", term::YELLOW, term::BROWN);
-    term::draw_text_at_colored(1, term::STATUS_ROW, "Press any key to return...", term::WHITE, term::DARK_GRAY);
+    term::draw_text_at_colored(1, term::APP_STATUS_ROW, "Press any key to return...", term::WHITE, term::DARK_GRAY);
 
     let colors = [
         term::BLUE, term::GREEN, term::CYAN, term::RED, term::PURPLE,
@@ -930,7 +911,6 @@ pub fn demo_lines() {
         core::hint::spin_loop();
     }
     term::clear();
-    term::status_bar();
 }
 
 // --- SNAKE ---
@@ -1043,9 +1023,9 @@ pub fn snake() {
     let mut last = now();
     let step = tsc_per_ms() * 140;
 
-    term::draw_text_at_colored(1, term::STATUS_ROW, "SNAKE  score ", term::YELLOW, term::DARK_GRAY);
-    draw_num_at(14, term::STATUS_ROW, score, term::YELLOW, term::DARK_GRAY);
-    term::draw_text_at_colored(20, term::STATUS_ROW, "arrows move, Q quits", term::LIGHT_GRAY, term::DARK_GRAY);
+    term::draw_text_at_colored(1, term::APP_STATUS_ROW, "SNAKE  score ", term::YELLOW, term::DARK_GRAY);
+    draw_num_at(14, term::APP_STATUS_ROW, score, term::YELLOW, term::DARK_GRAY);
+    term::draw_text_at_colored(20, term::APP_STATUS_ROW, "arrows move, Q quits", term::LIGHT_GRAY, term::DARK_GRAY);
 
     loop {
         while let Some(key) = keyboard::poll() {
@@ -1124,8 +1104,8 @@ pub fn snake() {
         if ate {
             score += 1;
             sound::beep(800, 30, tsc_per_ms());
-            term::draw_text_at_colored(14, term::STATUS_ROW, "      ", term::YELLOW, term::DARK_GRAY);
-            draw_num_at(14, term::STATUS_ROW, score, term::YELLOW, term::DARK_GRAY);
+            term::draw_text_at_colored(14, term::APP_STATUS_ROW, "      ", term::YELLOW, term::DARK_GRAY);
+            draw_num_at(14, term::APP_STATUS_ROW, score, term::YELLOW, term::DARK_GRAY);
             food = place_food(len);
             term::put_at_colored(food.0, food.1, b'*', term::LIGHT_RED, bg);
         }
@@ -1134,7 +1114,7 @@ pub fn snake() {
 
 fn game_over(score: i64, quit: bool) {
     sound::beep(200, 200, tsc_per_ms());
-    let y = (term::BODY_TOP + term::BODY_BOTTOM) / 2;
+    let y = (term::APP_CONTENT_TOP + term::APP_CONTENT_BOTTOM) / 2;
     let msg = if quit { "BYE" } else { "GAME OVER" };
     let x = (term::COLS - msg.len()) / 2;
     let bg = term::theme_bg();
@@ -1146,7 +1126,6 @@ fn game_over(score: i64, quit: bool) {
         core::hint::spin_loop();
     }
     term::clear();
-    term::status_bar();
 }
 
 fn bench() {
