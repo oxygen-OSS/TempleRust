@@ -97,7 +97,9 @@ pub fn init() {
         let _ = mouse_cmd(0xf6); // defaults
         // IntelliMouse wheel negotiation: sample-rate magic sequence.
         mouse_rate(200); mouse_rate(100); mouse_rate(80);
-        let id = mouse_cmd(0xf2);
+        let _ = mouse_cmd(0xf2);
+        wait_read();
+        let id = inb(0x60);
         let packet_len = if id == 3 || id == 4 { 4 } else { 3 };
         let _ = mouse_cmd(0xf4); // enable data reporting
 
