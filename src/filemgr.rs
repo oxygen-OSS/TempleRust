@@ -191,7 +191,6 @@ fn open_fullscreen_modal() {
 /// window's client, and tell the compositor everything changed.
 unsafe fn restore_after_modal(sp: *mut State) {
     (*sp).dir_idx = (*sp).dir_idx.min(DIRS.len() - 1);
-    term::mark_bg_dirty();
     draw_chrome();
     draw_panes((*sp).dir_idx, (*sp).file_idx, (*sp).in_files);
 }
