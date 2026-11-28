@@ -62,6 +62,7 @@ struct AppApi {
     open: fn(),
     frame: fn(focused: bool, key: Option<Key>, click: Option<(usize, usize)>) -> bool,
     buffer: fn() -> *mut Cell,
+    target: fn() -> *mut Cell,
 }
 
 fn api(kind: Kind) -> AppApi {
@@ -71,24 +72,28 @@ fn api(kind: Kind) -> AppApi {
             open: crate::terminal::win_open,
             frame: crate::terminal::win_frame,
             buffer: crate::terminal::win_buffer,
+            target: crate::terminal::win_target_buffer,
         },
         Kind::Calc => AppApi {
             size: crate::calc_gui::win_size,
             open: crate::calc_gui::win_open,
             frame: crate::calc_gui::win_frame,
             buffer: crate::calc_gui::win_buffer,
+            target: crate::calc_gui::win_buffer,
         },
         Kind::SysMon => AppApi {
             size: crate::sysmon::win_size,
             open: crate::sysmon::win_open,
             frame: crate::sysmon::win_frame,
             buffer: crate::sysmon::win_buffer,
+            target: crate::sysmon::win_buffer,
         },
         Kind::FileMgr => AppApi {
             size: crate::filemgr::win_size,
             open: crate::filemgr::win_open,
             frame: crate::filemgr::win_frame,
             buffer: crate::filemgr::win_buffer,
+            target: crate::filemgr::win_buffer,
         },
     }
 }
@@ -120,7 +125,7 @@ pub fn open(kind: Kind) {
             changed: true,
         };
         core::ptr::addr_of_mut!(N).write(n + 1);
-        term::begin_target((a.buffer)(), w, h);
+        term::begin_target((a.target)(), w, h);
         (a.open)();
         term::end_target();
     }
@@ -306,6 +311,16 @@ pub fn frame() {
         if let Some(mev) = mev {
             let mcol = mev.x as isize / cw;
             let mrow = mev.y as isize / ch;
+            if mev.wheel != 0 {
+                for i in (0..n).rev() {
+                    let win = &*wins.add(i);
+                    if win.kind == Kind::Terminal && mcol >= win.x && mcol < win.x + win.w as isize && mrow > win.y && mrow <= win.y + win.h as isize {
+                        crate::terminal::scroll_wheel(mev.wheel);
+                        (*wins.add(i)).changed = true;
+                        break;
+                    }
+                }
+            }
 
             if left_now {
                 if !drag && pressed {
@@ -387,7 +402,7 @@ pub fn frame() {
             } else {
                 None
             };
-            term::begin_target((a.buffer)(), w, h);
+            term::begin_target((a.target)(), w, h);
             // keep terminal cursor state coherent across frames via its own state;
             // other apps repaint fully
             let keep = (a.frame)(is_focus, if is_focus { key } else { None }, click);
