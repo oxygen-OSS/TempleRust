@@ -397,6 +397,11 @@ pub fn mouse_pop() -> Option<u8> {
     }
 }
 
+/// Whether a keyboard byte is waiting in the ring buffer.
+pub fn kb_pending() -> bool {
+    unsafe { *core::ptr::addr_of!(KHEAD) != *core::ptr::addr_of!(KTAIL) }
+}
+
 /// (PIT ticks, keyboard bytes, mouse bytes) since boot — live IRQ activity
 /// for SysMon.
 pub fn irq_stats() -> (u32, u32, u32) {
