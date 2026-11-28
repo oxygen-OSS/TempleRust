@@ -291,6 +291,7 @@ pub unsafe extern "C" fn irq_common(vec: usize) {
 /// exception frame (which may contain a hardware-pushed error code).
 #[unsafe(no_mangle)]
 pub extern "C" fn exception_fatal(vector: usize, error_code: usize) -> ! {
+    unsafe { core::arch::asm!("cli", options(nomem, nostack)); }
     panic!("CPU exception: vector={} error={:#x}", vector, error_code);
 }
 
