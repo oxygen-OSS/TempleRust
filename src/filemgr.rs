@@ -187,10 +187,10 @@ fn open_fullscreen_modal() {
     term::end_target();
 }
 
-/// Restore state after a fullscreen modal: clear the desktop, redraw this
-/// window's client, and tell the compositor everything changed.
+/// Resume this window's private buffer after the fullscreen modal returns.
 unsafe fn restore_after_modal(sp: *mut State) {
     (*sp).dir_idx = (*sp).dir_idx.min(DIRS.len() - 1);
+    term::begin_target(core::ptr::addr_of_mut!(BUF) as *mut Cell, WIN_W, WIN_H);
     draw_chrome();
     draw_panes((*sp).dir_idx, (*sp).file_idx, (*sp).in_files);
 }
