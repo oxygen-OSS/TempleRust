@@ -297,6 +297,52 @@ pub fn theme_bg() -> u8 {
     BLACK
 }
 
+static MODE_TEXT: SyncCell<([u8; 24], usize)> =
+    SyncCell(UnsafeCell::new(([0; 24], 0)));
+
+fn put_uint(buf: &mut [u8], mut value: u64) -> usize {
+    let mut tmp = [0u8; 20];
+    let mut i = tmp.len();
+    if value == 0 {
+        i -= 1;
+        tmp[i] = b'0';
+    }
+    while value > 0 {
+        i -= 1;
+        tmp[i] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    let digits = &tmp[i..];
+    buf[..digits.len()].copy_from_slice(digits);
+    digits.len()
+}
+
+/// Current framebuffer dimensions and pixel depth, e.g. "1280x800x32".
+pub fn mode_text() -> &'static str {
+    unsafe {
+        let (buf, len) = &mut *MODE_TEXT.0.get();
+        let mut i = 0;
+        i += put_uint(&mut buf[i..], fb::width() as u64);
+        buf[i] = b'x';
+        i += 1;
+        i += put_uint(&mut buf[i..], fb::height() as u64);
+        buf[i] = b'x';
+        i += 1;
+        i += put_uint(
+            &mut buf[i..],
+            if fb::is_linear() { fb::bpp() as u64 } else { 16 },
+        );
+        *len = i;
+        core::str::from_utf8(&buf[..*len]).unwrap_or("?")
+    }
+}
+
+/// Number of logical CPUs reported by CPUID (falls back to one if unavailable).
+pub fn logical_cpus() -> u32 {
+    let r = core::arch::x86_64::__cpuid(1);
+    ((r.ebx >> 16) & 0xffff).max(1)
+}
+
 pub unsafe fn draw_cell(x: usize, y: usize) {
     let p = s();
     let cell = (*p).cells[y][x];
