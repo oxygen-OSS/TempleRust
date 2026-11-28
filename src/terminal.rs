@@ -171,7 +171,7 @@ fn run_fullscreen(st: &mut State, cmd: &[u8]) {
     crate::wm::reset_desktop();
     term::begin_target(win_target_buffer(), W, H);
     fill_bg();
-    core::ptr::addr_of_mut!(VIEW_OFFSET).write(0);
+    unsafe { core::ptr::addr_of_mut!(VIEW_OFFSET).write(0); }
     term::set_tgt_cursor(0, 0);
     prompt();
     let (cx, cy) = term::tgt_cursor();
