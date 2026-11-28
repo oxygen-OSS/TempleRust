@@ -141,15 +141,15 @@ IRQ_STUB irq0_stub, {pit}
 IRQ_STUB irq1_stub, {kbd}
 IRQ_STUB irq12_stub, {mouse}
 
-// Reserved/unconfigured vectors must at least return without touching a
-// nonexistent error-code frame. All architectural exceptions 0..31 are
-// replaced below with their dedicated stubs during IDT setup.
+# Reserved/unconfigured vectors must at least return without touching a
+# nonexistent error-code frame. All architectural exceptions 0..31 are
+# replaced below with their dedicated stubs during IDT setup.
 .globl irq_default_stub
 irq_default_stub:
     iretq
 
-// Exceptions without a hardware error code get a synthetic zero so the
-// common handler always sees [vector, error_code, RIP, CS, RFLAGS, ...].
+# Exceptions without a hardware error code get a synthetic zero so the
+# common handler always sees [vector, error_code, RIP, CS, RFLAGS, ...].
 .macro EXC_NOERR vector
 .globl exception_\vector\()_stub
 exception_\vector\()_stub:
@@ -158,7 +158,7 @@ exception_\vector\()_stub:
     jmp exception_common
 .endm
 
-// The CPU already pushed an error code for these exception vectors.
+# The CPU already pushed an error code for these exception vectors.
 .macro EXC_ERR vector
 .globl exception_\vector\()_stub
 exception_\vector\()_stub:
@@ -201,8 +201,8 @@ EXC_NOERR 31
 
 .globl exception_common
 exception_common:
-    // Fatal path: preserve enough state for a normal ABI call. It never
-    // returns, so the interrupted register/FPU context does not need restore.
+    # Fatal path: preserve enough state for a normal ABI call. It never
+    # returns, so the interrupted register/FPU context does not need restore.
     push rax
     push rbx
     push rcx
@@ -218,8 +218,8 @@ exception_common:
     push r13
     push r14
     push r15
-    mov rdi, [rsp + 120]   // vector
-    mov rsi, [rsp + 128]   // error code
+    mov rdi, [rsp + 120]   # vector
+    mov rsi, [rsp + 128]   # error code
     and rsp, -16
     call exception_fatal
 .Lexception_halt:
