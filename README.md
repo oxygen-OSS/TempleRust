@@ -44,6 +44,11 @@ qemu-system-x86_64 -m 64 -drive format=raw,file=build/temple-rust.img -audiodev 
 gnome-boxes build/temple-rust.img
 ```
 
+## Special Thanks
+
+- [OpenAI](https://github.com/OPENAI) - for providing the developer with an AI tool empowering the development of the OS.
+- [caqqxd](https://github.com/caqqxd) - lead developer and owner of Oxygen-OSS.
+
 ## TempleRust Features
 
 ### 1. DolDoc Hypertext Markup Engine
