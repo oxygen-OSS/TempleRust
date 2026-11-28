@@ -331,6 +331,12 @@ pm32:
     orl $0x620, %eax                /* PAE | OSFXSR | OSXMMEXCPT */
     movl %eax, %cr4
 
+    /* Enable the FXSAVE/FXRSTOR path used by interrupt entry. */
+    movl %cr0, %eax
+    andl $~0x0c, %eax               /* clear EM and TS */
+    orl $0x02, %eax                 /* set MP */
+    movl %eax, %cr0
+
     movl $0x90000, %eax
     movl %eax, %cr3                 /* PML4 */
 
