@@ -252,22 +252,22 @@ extern "C" {
 
 fn exception_stub_ptrs() -> [usize; 32] {
     [
-        exception_0_stub as usize, exception_1_stub as usize,
-        exception_2_stub as usize, exception_3_stub as usize,
-        exception_4_stub as usize, exception_5_stub as usize,
-        exception_6_stub as usize, exception_7_stub as usize,
-        exception_8_stub as usize, exception_9_stub as usize,
-        exception_10_stub as usize, exception_11_stub as usize,
-        exception_12_stub as usize, exception_13_stub as usize,
-        exception_14_stub as usize, exception_15_stub as usize,
-        exception_16_stub as usize, exception_17_stub as usize,
-        exception_18_stub as usize, exception_19_stub as usize,
-        exception_20_stub as usize, exception_21_stub as usize,
-        exception_22_stub as usize, exception_23_stub as usize,
-        exception_24_stub as usize, exception_25_stub as usize,
-        exception_26_stub as usize, exception_27_stub as usize,
-        exception_28_stub as usize, exception_29_stub as usize,
-        exception_30_stub as usize, exception_31_stub as usize,
+        exception_0_stub as *const () as usize, exception_1_stub as *const () as usize,
+        exception_2_stub as *const () as usize, exception_3_stub as *const () as usize,
+        exception_4_stub as *const () as usize, exception_5_stub as *const () as usize,
+        exception_6_stub as *const () as usize, exception_7_stub as *const () as usize,
+        exception_8_stub as *const () as usize, exception_9_stub as *const () as usize,
+        exception_10_stub as *const () as usize, exception_11_stub as *const () as usize,
+        exception_12_stub as *const () as usize, exception_13_stub as *const () as usize,
+        exception_14_stub as *const () as usize, exception_15_stub as *const () as usize,
+        exception_16_stub as *const () as usize, exception_17_stub as *const () as usize,
+        exception_18_stub as *const () as usize, exception_19_stub as *const () as usize,
+        exception_20_stub as *const () as usize, exception_21_stub as *const () as usize,
+        exception_22_stub as *const () as usize, exception_23_stub as *const () as usize,
+        exception_24_stub as *const () as usize, exception_25_stub as *const () as usize,
+        exception_26_stub as *const () as usize, exception_27_stub as *const () as usize,
+        exception_28_stub as *const () as usize, exception_29_stub as *const () as usize,
+        exception_30_stub as *const () as usize, exception_31_stub as *const () as usize,
     ]
 }
 
@@ -397,12 +397,6 @@ pub fn mouse_pop() -> Option<u8> {
     }
 }
 
-pub fn kb_pending() -> bool {
-    unsafe {
-        *core::ptr::addr_of!(KHEAD) != *core::ptr::addr_of!(KTAIL)
-    }
-}
-
 /// (PIT ticks, keyboard bytes, mouse bytes) since boot — live IRQ activity
 /// for SysMon.
 pub fn irq_stats() -> (u32, u32, u32) {
@@ -444,29 +438,13 @@ pub fn pit_wait(count: u16) -> bool {
         // events_on() has enabled IF before the desktop loop starts.
         core::arch::asm!("cli");
 
-        let head = *core::ptr::addr_of!(KHEAD);
-        let tail = *core::ptr::addr_of!(KTAIL);
-        if head != tail {
+        if kb_pending() {
             core::arch::asm!("sti");
             return false;
         }
 
-        core::arch::asm!(
-            "mov dx, 0x43",
-            "mov al, 0x30",
-            "out dx, al",
-            "mov dx, 0x40",
-            "mov ax, r8w",
-            "out dx, al",
-            "mov al, ah",
-            "out dx, al",
-            "sti",
-            "hlt",
-            in("r8") (count as u64),
-            out("rax") _,
-            out("rdx") _,
-            options(nostack)
-        );
+        pit_oneshot(count);
+        core::arch::asm!("sti", "hlt", options(nostack));
     }
     true
 }
