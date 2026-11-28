@@ -56,7 +56,6 @@ static mut DRAG: bool = false;
 static mut GRAB_DX: isize = 0;
 static mut GRAB_DY: isize = 0;
 static mut PREV_LEFT: bool = false;
-static mut DESKTOP_MODE: bool = false;
 
 struct AppApi {
     size: fn() -> (usize, usize),
@@ -126,10 +125,6 @@ pub fn open(kind: Kind) {
         term::begin_target((a.buffer)(), w, h);
         (a.open)();
         term::end_target();
-        if !*core::ptr::addr_of!(DESKTOP_MODE) {
-            term::snapshot_desktop();
-            run();
-        }
     }
 }
 
@@ -173,25 +168,10 @@ unsafe fn close(i: usize) {
         (*wins)[j] = (*wins)[j + 1];
     }
     core::ptr::addr_of_mut!(N).write(n - 1);
-    term::mark_bg_dirty();
-}
-
-/// True while any window is open.
-
-/// Blocking compositor loop (non-desktop mode). Returns when all windows close.
-pub fn run() {
-    while unsafe { *core::ptr::addr_of!(N) } > 0 {
-        frame();
-        term::frame_wait();
-    }
 }
 
 /// Desktop shell: black background, top panel, always-on compositor.
 pub fn desktop_loop() -> ! {
-    unsafe {
-        core::ptr::addr_of_mut!(DESKTOP_MODE).write(true);
-    }
-    term::set_modern_ui(true);
     draw_desktop_base();
     term::snapshot_desktop();
     // start with a terminal window
