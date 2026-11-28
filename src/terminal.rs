@@ -102,7 +102,7 @@ pub fn win_buffer() -> *mut Cell {
 
 fn fill_bg() {
     unsafe {
-        let buf = win_buffer();
+        let buf = win_target_buffer();
         for i in 0..W * H {
             *buf.add(i) = Cell {
                 ch: b' ',
@@ -169,7 +169,7 @@ fn run_fullscreen(st: &mut State, cmd: &[u8]) {
     crate::shell::execute(cmd);
     // restore desktop for compositor and terminal buffer
     crate::wm::reset_desktop();
-    term::begin_target(win_buffer(), W, H);
+    term::begin_target(win_target_buffer(), W, H);
     fill_bg();
     core::ptr::addr_of_mut!(VIEW_OFFSET).write(0);
     term::set_tgt_cursor(0, 0);
