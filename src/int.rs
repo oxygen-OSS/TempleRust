@@ -89,50 +89,186 @@ fn set_gate(n: usize, fnaddr: usize) {
 }
 
 // --- interrupt stubs ---------------------------------------------------------
+//
+// IRQs can arrive at any instruction, so their entry path must not rely on
+// the interrupted stack's alignment. The stubs save the volatile GPRs and
+// the legacy x87/SSE state, switch to a 16-byte-aligned call stack, then
+// restore the exact interrupted state before iretq.
+//
+// The kernel is built with -C no-redzone=yes (see .cargo/config.toml): an
+// interrupt frame itself is written below RSP and would otherwise corrupt
+// compiler temporaries in the SysV red zone.
 
-// Stub layout: save all caller-saved registers, pass the vector in rdi,
-// call the Rust handler, restore, iretq. The handler keeps its own
-// callee-saved registers intact.
 core::arch::global_asm!(
-    "\n.section .text.irq,\"ax\"
-.globl irq0_stub, irq1_stub, irq12_stub, irq_default_stub
-irq0_stub:
-    push rax; push rcx; push rdx; push rsi; push rdi
-    push r8; push r9; push r10; push r11
-    mov edi, {pit}
+    r#"
+.section .text.irq,"ax"
+
+.macro IRQ_STUB name, vector
+.globl \name
+\name:
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    mov r12, rsp
+    and rsp, -16
+    sub rsp, 512
+    fxsave64 [rsp]
+    mov edi, \vector
     call irq_common
-    pop r11; pop r10; pop r9; pop r8
-    pop rdi; pop rsi; pop rdx; pop rcx; pop rax
+    fxrstor64 [rsp]
+    mov rsp, r12
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
     iretq
-irq1_stub:
-    push rax; push rcx; push rdx; push rsi; push rdi
-    push r8; push r9; push r10; push r11
-    mov edi, {kbd}
-    call irq_common
-    pop r11; pop r10; pop r9; pop r8
-    pop rdi; pop rsi; pop rdx; pop rcx; pop rax
-    iretq
-irq12_stub:
-    push rax; push rcx; push rdx; push rsi; push rdi
-    push r8; push r9; push r10; push r11
-    mov edi, {mouse}
-    call irq_common
-    pop r11; pop r10; pop r9; pop r8
-    pop rdi; pop rsi; pop rdx; pop rcx; pop rax
-    iretq
+.endm
+
+IRQ_STUB irq0_stub, {pit}
+IRQ_STUB irq1_stub, {kbd}
+IRQ_STUB irq12_stub, {mouse}
+
+# Reserved/unconfigured vectors must at least return without touching a
+# nonexistent error-code frame. All architectural exceptions 0..31 are
+# replaced below with their dedicated stubs during IDT setup.
+.globl irq_default_stub
 irq_default_stub:
     iretq
-",
+
+# Exceptions without a hardware error code get a synthetic zero so the
+# common handler always sees [vector, error_code, RIP, CS, RFLAGS, ...].
+.macro EXC_NOERR vector
+.globl exception_\vector\()_stub
+exception_\vector\()_stub:
+    push 0
+    push \vector
+    jmp exception_common
+.endm
+
+# The CPU already pushed an error code for these exception vectors.
+.macro EXC_ERR vector
+.globl exception_\vector\()_stub
+exception_\vector\()_stub:
+    push \vector
+    jmp exception_common
+.endm
+
+EXC_NOERR 0
+EXC_NOERR 1
+EXC_NOERR 2
+EXC_NOERR 3
+EXC_NOERR 4
+EXC_NOERR 5
+EXC_NOERR 6
+EXC_NOERR 7
+EXC_ERR   8
+EXC_NOERR 9
+EXC_ERR   10
+EXC_ERR   11
+EXC_ERR   12
+EXC_ERR   13
+EXC_ERR   14
+EXC_NOERR 15
+EXC_NOERR 16
+EXC_ERR   17
+EXC_NOERR 18
+EXC_NOERR 19
+EXC_NOERR 20
+EXC_ERR   21
+EXC_NOERR 22
+EXC_NOERR 23
+EXC_NOERR 24
+EXC_NOERR 25
+EXC_NOERR 26
+EXC_NOERR 27
+EXC_NOERR 28
+EXC_ERR   29
+EXC_ERR   30
+EXC_NOERR 31
+
+.globl exception_common
+exception_common:
+    # Fatal path: preserve enough state for a normal ABI call. It never
+    # returns, so the interrupted register/FPU context does not need restore.
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rbp
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rdi, [rsp + 120]   # vector
+    mov rsi, [rsp + 128]   # error code
+    and rsp, -16
+    call exception_fatal
+.Lexception_halt:
+    cli
+    hlt
+    jmp .Lexception_halt
+"#,
     pit = const VEC_PIT,
     kbd = const VEC_KBD,
     mouse = const VEC_MOUSE,
 );
 
 extern "C" {
+    fn irq_default_stub();
     fn irq0_stub();
     fn irq1_stub();
     fn irq12_stub();
-    fn irq_default_stub();
+    fn exception_0_stub(); fn exception_1_stub(); fn exception_2_stub();
+    fn exception_3_stub(); fn exception_4_stub(); fn exception_5_stub();
+    fn exception_6_stub(); fn exception_7_stub(); fn exception_8_stub();
+    fn exception_9_stub(); fn exception_10_stub(); fn exception_11_stub();
+    fn exception_12_stub(); fn exception_13_stub(); fn exception_14_stub();
+    fn exception_15_stub(); fn exception_16_stub(); fn exception_17_stub();
+    fn exception_18_stub(); fn exception_19_stub(); fn exception_20_stub();
+    fn exception_21_stub(); fn exception_22_stub(); fn exception_23_stub();
+    fn exception_24_stub(); fn exception_25_stub(); fn exception_26_stub();
+    fn exception_27_stub(); fn exception_28_stub(); fn exception_29_stub();
+    fn exception_30_stub(); fn exception_31_stub();
+}
+
+fn exception_stub_ptrs() -> [usize; 32] {
+    [
+        exception_0_stub as usize, exception_1_stub as usize,
+        exception_2_stub as usize, exception_3_stub as usize,
+        exception_4_stub as usize, exception_5_stub as usize,
+        exception_6_stub as usize, exception_7_stub as usize,
+        exception_8_stub as usize, exception_9_stub as usize,
+        exception_10_stub as usize, exception_11_stub as usize,
+        exception_12_stub as usize, exception_13_stub as usize,
+        exception_14_stub as usize, exception_15_stub as usize,
+        exception_16_stub as usize, exception_17_stub as usize,
+        exception_18_stub as usize, exception_19_stub as usize,
+        exception_20_stub as usize, exception_21_stub as usize,
+        exception_22_stub as usize, exception_23_stub as usize,
+        exception_24_stub as usize, exception_25_stub as usize,
+        exception_26_stub as usize, exception_27_stub as usize,
+        exception_28_stub as usize, exception_29_stub as usize,
+        exception_30_stub as usize, exception_31_stub as usize,
+    ]
 }
 
 #[unsafe(no_mangle)]
@@ -156,6 +292,15 @@ pub unsafe extern "C" fn irq_common(vec: usize) {
         PIT_TICKS.fetch_add(1, Ordering::Relaxed);
         outb(0x20, 0x20);
     }
+}
+
+
+/// Stop on a CPU exception instead of attempting to iretq through an
+/// exception frame (which may contain a hardware-pushed error code).
+#[unsafe(no_mangle)]
+pub extern "C" fn exception_fatal(vector: usize, error_code: usize) -> ! {
+    unsafe { core::arch::asm!("cli", options(nomem, nostack)); }
+    panic!("CPU exception: vector={} error={:#x}", vector, error_code);
 }
 
 // --- PS/2 ring buffers -------------------------------------------------------
@@ -343,6 +488,11 @@ pub fn init() {
         let st12 = irq12_stub_ptr();
         for i in 0..256 {
             set_gate(i, dflt);
+        }
+        // CPU exceptions need vector-specific entry stubs because a
+        // subset of them arrive with a hardware-pushed error code.
+        for (vector, stub) in exception_stub_ptrs().iter().enumerate() {
+            set_gate(vector, *stub);
         }
         set_gate(VEC_PIT, st0);
         set_gate(VEC_KBD, st1);
