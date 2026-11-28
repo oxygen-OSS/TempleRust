@@ -99,13 +99,6 @@ pub fn set_fps_cap(n: u64) {
     }
 }
 
-/// Logical (visible) CPU count, straight from CPUID. Used by the menu bar.
-/// Some models report an empty count in CPUID.1H.EBX[23:16]; fall back to 1.
-pub fn logical_cpus() -> u32 {
-    let r = core::arch::x86_64::__cpuid(1);
-    ((r.ebx >> 16) & 0xffff).max(1)
-}
-
 /// One frame of the OS main loop: idles until the next frame slot so the loop
 /// runs at `FPS_CAP` overall, then stamps the frame for the FPS meter. The
 /// CPU sleeps (`hlt`) in between, woken by the PIT deadline shot, an input
