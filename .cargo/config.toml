@@ -8,4 +8,6 @@ rustflags = [
     "-C", "link-arg=-no-pie",
     "-C", "link-arg=--build-id=none",
     "-C", "relocation-model=static",
+    # Interrupt entry uses the current stack, so the SysV red zone is unsafe.
+    "-C", "no-redzone=yes",
 ]
