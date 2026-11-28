@@ -108,7 +108,6 @@ pub fn cmd_run(arg: &str) {
         entry();
     }
 
-    // The app scribbled all over the framebuffer; bring the shell back.
-    term::draw_chrome();
+    // Restore the WM-composited cell surface after the app touched the framebuffer.
     term::repaint();
 }
