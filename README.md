@@ -1,9 +1,9 @@
 # TempleRust
 
 A tiny TempleOS-inspired operating system prototype written in Rust. It boots
-from a hand-written BIOS bootloader into 64-bit long mode and drops you into an
-authentic TempleOS-style environment: DolDoc hypertext, HolyC command line,
-PC speaker audio, RedSea virtual filesystem, and an interactive text editor.
+from a hand-written BIOS bootloader into 64-bit long mode and drops you into a
+windowed desktop: a persistent compositor, movable app windows, a HolyC
+terminal, DolDoc documents, PC speaker audio, and an in-memory RedSea filesystem.
 
 ![screenshot](docs/screenshot.png)
 
@@ -79,11 +79,11 @@ Launch with `Ed("filename");` to edit files in full-screen:
 - Typing, Enter, Backspace editing.
 - `<ESC>` saves changes to the VFS and exits; `<CTRL-Q>` aborts.
 
-### 6. Authentic Visual Chrome & Themes
-- Top Menu Bar: gold/brown status strip with menu indicators and CPU/FPS counters.
-- Window Frame: CP437 box-drawing border with `[X]` close widget.
-- 16-color VGA palette with full 256-glyph CP437 font.
-- Themes: switch dynamically with `Theme("classic");` (TempleOS white canvas), `Theme("blue");`, or `Theme("dark");`.
+### 6. Windowed Desktop
+- A persistent WM owns the screen and composites the desktop panel, windows, and pointer.
+- Terminal, File Manager, Calculator, and System Monitor use independent cell buffers.
+- Windows can overlap, move, focus, and close without a second full-screen shell renderer.
+- The legacy full-screen menu, command-line frame, status bar, and theme switcher are removed.
 
 ### 7. HolyC AOT Compiler (`hcc/`)
 TempleOS compiles HolyC sources with a JIT inside the OS; this prototype keeps
@@ -140,7 +140,7 @@ hcc/target/release/hcc apps/Hello.HC build/apps/Hello.bin --api build/kernel_api
 | `Help;` / `Man;` | master command and documentation index (`<F1>`) |
 | `About;` / `Ver;` | system information |
 | `Bench;` | measure fill and text-repaint speed |
-| `Fps(n);` | set the main-loop frame-rate cap (1..120, default 60); `Fps;` shows cap & measured rate (also live in the menu bar) |
+| `Fps(n);` | set the main-loop frame-rate cap (1..120, default 60); `Fps;` shows cap and measured rate (also live in the desktop panel) |
 | `Video(1280x800);` | change screen resolution at runtime (LFB modes; also `Video(1280,800);`) |
 | `Snake;` | play snake arcade game |
 | `Life;` | Conway's Game of Life simulation |
