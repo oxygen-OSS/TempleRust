@@ -10,6 +10,7 @@ pub struct MouseEvent {
     pub left: bool,
     #[allow(dead_code)]
     pub right: bool,
+    pub wheel: i8,
 }
 
 struct MouseState {
@@ -17,7 +18,8 @@ struct MouseState {
     y: isize,
     left: bool,
     right: bool,
-    packet: [u8; 3],
+    packet: [u8; 4],
+    packet_len: usize,
     packet_idx: usize,
     cursor_visible: bool,
 }
@@ -27,7 +29,8 @@ static mut MOUSE: MouseState = MouseState {
     y: 240,
     left: false,
     right: false,
-    packet: [0; 3],
+    packet: [0; 4],
+    packet_len: 3,
     packet_idx: 0,
     cursor_visible: true,
 };
@@ -56,10 +59,19 @@ unsafe fn wait_write() {
 
 unsafe fn wait_read() {
     for _ in 0..100_000 {
-        if inb(0x64) & 1 != 0 {
-            break;
-        }
+        if inb(0x64) & 1 != 0 { break; }
     }
+}
+
+unsafe fn mouse_cmd(cmd: u8) -> u8 {
+    wait_write(); outb(0x64, 0xd4);
+    wait_write(); outb(0x60, cmd);
+    wait_read(); inb(0x60)
+}
+
+unsafe fn mouse_rate(rate: u8) {
+    let _ = mouse_cmd(0xf3);
+    let _ = mouse_cmd(rate);
 }
 
 pub fn init() {
@@ -82,26 +94,18 @@ pub fn init() {
         wait_write();
         outb(0x60, cfg);
 
-        // Tell mouse to use defaults (0xf6)
-        wait_write();
-        outb(0x64, 0xd4);
-        wait_write();
-        outb(0x60, 0xf6);
-        wait_read();
-        let _ = inb(0x60); // ACK
-
-        // Enable data reporting (0xf4)
-        wait_write();
-        outb(0x64, 0xd4);
-        wait_write();
-        outb(0x60, 0xf4);
-        wait_read();
-        let _ = inb(0x60); // ACK
+        let _ = mouse_cmd(0xf6); // defaults
+        // IntelliMouse wheel negotiation: sample-rate magic sequence.
+        mouse_rate(200); mouse_rate(100); mouse_rate(80);
+        let id = mouse_cmd(0xf2);
+        let packet_len = if id == 3 || id == 4 { 4 } else { 3 };
+        let _ = mouse_cmd(0xf4); // enable data reporting
 
         let m = &mut *core::ptr::addr_of_mut!(MOUSE);
         m.x = (fb::width() / 2) as isize;
         m.y = (fb::height() / 2) as isize;
         m.packet_idx = 0;
+        m.packet_len = packet_len;
         m.cursor_visible = true;
 
         draw_cursor();
@@ -189,6 +193,7 @@ pub fn poll() -> Option<MouseEvent> {
         let mut any_packet = false;
         let mut left = false;
         let mut right = false;
+        let mut wheel = 0i8;
 
         while let Some(data) = crate::int::mouse_pop() {
             if m.packet_idx == 0 && (data & 0x08) == 0 {
@@ -198,7 +203,7 @@ pub fn poll() -> Option<MouseEvent> {
 
             m.packet[m.packet_idx] = data;
             m.packet_idx += 1;
-            if m.packet_idx != 3 {
+            if m.packet_idx != m.packet_len {
                 continue;
             }
             m.packet_idx = 0;
@@ -224,8 +229,10 @@ pub fn poll() -> Option<MouseEvent> {
             if (flags & 0x01) != 0 {
                 left = true;
             }
-            if (flags & 0x02) != 0 {
-                right = true;
+            if (flags & 0x02) != 0 { right = true; }
+            if m.packet_len == 4 {
+                let nib = (m.packet[3] & 0x0f) as i8;
+                wheel = if nib & 0x08 != 0 { nib - 16 } else { nib };
             }
         }
 
@@ -246,6 +253,7 @@ pub fn poll() -> Option<MouseEvent> {
             y: m.y as usize,
             left,
             right,
+            wheel,
         })
     }
 }
