@@ -351,6 +351,9 @@ fn view_file_popup(name: &str) {
         term::draw_text_at_colored(17, 0, name, term::WHITE, term::DARK_GRAY);
         term::draw_text_at_colored(17 + name.len(), 0, " ] (Press any key to return)", term::YELLOW, term::DARK_GRAY);
 
+        // The global terminal now starts at row 0; keep document text below its header.
+        term::newline();
+        term::newline();
         crate::doldoc::print_doldoc(content);
         term::newline();
 
