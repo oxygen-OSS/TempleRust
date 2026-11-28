@@ -141,6 +141,13 @@ IRQ_STUB irq0_stub, {pit}
 IRQ_STUB irq1_stub, {kbd}
 IRQ_STUB irq12_stub, {mouse}
 
+// Reserved/unconfigured vectors must at least return without touching a
+// nonexistent error-code frame. All architectural exceptions 0..31 are
+// replaced below with their dedicated stubs during IDT setup.
+.globl irq_default_stub
+irq_default_stub:
+    iretq
+
 // Exceptions without a hardware error code get a synthetic zero so the
 // common handler always sees [vector, error_code, RIP, CS, RFLAGS, ...].
 .macro EXC_NOERR vector
@@ -226,6 +233,7 @@ exception_common:
 );
 
 extern "C" {
+    fn irq_default_stub();
     fn irq0_stub();
     fn irq1_stub();
     fn irq12_stub();
