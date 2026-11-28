@@ -134,7 +134,6 @@ hcc/target/release/hcc apps/Hello.HC build/apps/Hello.bin --api build/kernel_api
 | `CpuRep;` / `Cpu;` | display CPU registers, TSC, and long-mode state |
 | `Date;` / `Time;` | display system uptime and TSC timestamp |
 | `Who;` | task status report |
-| `Theme("name");` | switch theme (`"classic"`, `"blue"`, `"dark"`) |
 | `DocToggle;` | toggle raw DolDoc display (`<CTRL-T>`) |
 | `Cls;` / `Clear;` | clear the screen |
 | `Help;` / `Man;` | master command and documentation index (`<F1>`) |
@@ -172,7 +171,7 @@ Bare integer expressions are evaluated directly (e.g. `(2+3)*4;`).
 | `src/main.rs` | entry point, `BootInfo`, freestanding `mem*` and `bcmp` |
 | `src/fb.rs` | linear framebuffer + planar fallback, scaled 8×16 glyphs |
 | `src/vga.rs` | planar VGA mode 12h fallback driver |
-| `src/term.rs` | 80×30 terminal with TempleOS menu bar, CP437 frames, and themes |
+| `src/term.rs` | 80×30 cell renderer and framebuffer compositor surface |
 | `src/doldoc.rs` | DolDoc hypertext markup parser and renderer |
 | `src/sound.rs` | PC speaker sound driver and music macro interpreter |
 | `src/vfs.rs` | contiguous RedSea-style virtual filesystem and docs |
