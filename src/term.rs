@@ -507,6 +507,9 @@ unsafe fn tgt_scroll() {
     if w == 0 || h == 0 {
         return;
     }
+    if t == crate::terminal::win_target_buffer() && w == crate::terminal::win_size().0 && h == crate::terminal::win_size().1 {
+        crate::terminal::capture_scrolled_line(t);
+    }
     for y in 0..h.saturating_sub(1) {
         for x in 0..w {
             *t.add(y * w + x) = *t.add((y + 1) * w + x);
