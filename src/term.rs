@@ -1,5 +1,4 @@
-//! A 80x30 cell terminal on top of the VGA/VBE driver, with TempleOS menu bar,
-//! window frame header, per-cell foreground and background colors, and theme support.
+//! Shared cell renderer for the WM desktop, app windows, and fullscreen tools.
 
 use core::cell::UnsafeCell;
 use core::fmt;
@@ -26,8 +25,6 @@ pub const LIGHT_RED: u8 = 12;
 pub const LIGHT_PURPLE: u8 = 13;
 pub const YELLOW: u8 = 14;
 pub const WHITE: u8 = 15;
-
-pub const MENU_ROW: usize = 0;
 
 // --- frame pacing & measured FPS ---------------------------------------------
 
@@ -109,73 +106,7 @@ pub fn logical_cpus() -> u32 {
     ((r.ebx >> 16) & 0xffff).max(1)
 }
 
-fn push_num(buf: &mut [u8], i: &mut usize, mut n: u64) {
-    if *i >= buf.len() {
-        return;
-    }
-    if n == 0 {
-        buf[*i] = b'0';
-        *i += 1;
-        return;
-    }
-    let mut digits = [0u8; 4];
-    let mut d = 0;
-    while n > 0 && d < 4 {
-        digits[d] = b'0' + (n % 10) as u8;
-        n /= 10;
-        d += 1;
-    }
-    for j in (0..d).rev() {
-        if *i >= buf.len() {
-            break;
-        }
-        buf[*i] = digits[j];
-        *i += 1;
-    }
-}
-
-/// Build "CPUs <n>  FPS <rate>" from live data into `buf`, return the slice.
-fn info_str(buf: &mut [u8]) -> &str {
-    let mut i = 0usize;
-    for &c in b"CPUs " {
-        if i < buf.len() {
-            buf[i] = c;
-            i += 1;
-        }
-    }
-    push_num(buf, &mut i, logical_cpus() as u64);
-    for &c in b"  FPS " {
-        if i < buf.len() {
-            buf[i] = c;
-            i += 1;
-        }
-    }
-    push_num(buf, &mut i, fps());
-    core::str::from_utf8(&buf[..i]).unwrap_or("CPUs 1  FPS 60")
-}
-
-fn menu_colors() -> (u8, u8) {
-    match theme() {
-        Theme::Classic => (BROWN, WHITE),
-        Theme::Blue => (LIGHT_GRAY, BLACK),
-        Theme::Dark => (DARK_GRAY, WHITE),
-    }
-}
-
-pub fn draw_panel_info() {
-    let (menu_bg, menu_fg) = menu_colors();
-    let mut buf = [0u8; 24];
-    let info = info_str(&mut buf);
-    // Clear a region wide enough for every possible value of the info line.
-    let slack = 6usize;
-    let x0 = COLS.saturating_sub(info.len() + slack + 1);
-    for x in x0..COLS {
-        put_at_colored(x, MENU_ROW, b' ', menu_fg, menu_bg);
-    }
-    if COLS > info.len() + 2 {
-        draw_text_at_colored(COLS - info.len() - 1, MENU_ROW, info, YELLOW, menu_bg);
-    }
-}/// One frame of the OS main loop: idles until the next frame slot so the loop
+/// One frame of the OS main loop: idles until the next frame slot so the loop
 /// runs at `FPS_CAP` overall, then stamps the frame for the FPS meter. The
 /// CPU sleeps (`hlt`) in between, woken by the PIT deadline shot, an input
 /// packet, or a freshly queued key; the OS runs with interrupts enabled, so
@@ -247,17 +178,10 @@ fn wait_early_released(remaining_start: u64) {
         remaining = remaining_start.saturating_sub(elapsed);
     }
 }
-pub const TITLE_ROW: usize = 1;
-pub const BODY_TOP: usize = 2;
-pub const BODY_BOTTOM: usize = 28;
-pub const STATUS_ROW: usize = 29;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Theme {
-    Classic, // TempleOS default: White background, Black text, Red/Blue chrome
-    Blue,    // Retro Blue background, White text
-    Dark,    // Dark background, White text
-}
+// Layout rows reserved by temporary fullscreen tools (editor and demos).
+pub const APP_CONTENT_TOP: usize = 2;
+pub const APP_CONTENT_BOTTOM: usize = ROWS - 2;
+pub const APP_STATUS_ROW: usize = ROWS - 1;
 
 #[derive(Clone, Copy)]
 pub struct Cell {
@@ -266,10 +190,10 @@ pub struct Cell {
     pub bg: u8,
 }
 
-const EMPTY_BLUE: Cell = Cell {
+const EMPTY_CELL: Cell = Cell {
     ch: b' ',
-    fg: WHITE,
-    bg: BLUE,
+    fg: LIGHT_GRAY,
+    bg: BLACK,
 };
 
 struct Screen {
@@ -278,7 +202,6 @@ struct Screen {
     y: usize,
     fg: u8,
     bg: u8,
-    theme: Theme,
     cur_x: usize,
     cur_y: usize,
 }
@@ -297,20 +220,6 @@ static mut TGT_CX: usize = 0;
 static mut TGT_CY: usize = 0;
 static mut TGT_FG: u8 = WHITE;
 static mut TGT_BG: u8 = BLACK;
-static mut MODERN_UI: bool = false;
-
-pub fn set_modern_ui(v: bool) {
-    unsafe {
-        core::ptr::addr_of_mut!(MODERN_UI).write(v);
-    }
-}
-
-pub fn is_modern_ui() -> bool {
-    unsafe { *core::ptr::addr_of!(MODERN_UI) }
-}
-/// so the compositor knows the desktop background changed and needs a repaint.
-static mut BG_DIRTY: bool = false;
-
 pub fn begin_target(buf: *mut Cell, w: usize, h: usize) {
     unsafe {
         core::ptr::addr_of_mut!(TGT).write(buf);
@@ -357,14 +266,7 @@ pub fn set_tgt_colors(fg: u8, bg: u8) {
     }
 }
 
-pub fn mark_bg_dirty() {
-    unsafe {
-        core::ptr::addr_of_mut!(BG_DIRTY).write(true);
-    }
-}
-
-
-static mut DESK: [[Cell; COLS]; ROWS] = [[EMPTY_BLUE; COLS]; ROWS];
+static mut DESK: [[Cell; COLS]; ROWS] = [[EMPTY_CELL; COLS]; ROWS];
 
 /// Snapshot current screen as the desktop background (call when desktop is clean).
 pub fn snapshot_desktop() {
@@ -381,111 +283,25 @@ pub fn restore_desktop() {
 }
 
 static SCREEN: SyncCell<Screen> = SyncCell(UnsafeCell::new(Screen {
-    cells: [[EMPTY_BLUE; COLS]; ROWS],
+    cells: [[EMPTY_CELL; COLS]; ROWS],
     x: 0,
-    y: BODY_TOP,
-    fg: WHITE,
-    bg: BLUE,
-    theme: Theme::Blue,
+    y: 0,
+    fg: LIGHT_GRAY,
+    bg: BLACK,
     cur_x: 0,
-    cur_y: BODY_TOP,
+    cur_y: 0,
 }));
 
 fn s() -> *mut Screen {
     SCREEN.0.get()
 }
 
-static MODE_TEXT: SyncCell<([u8; 24], usize)> = SyncCell(UnsafeCell::new(([0; 24], 0)));
-
-fn put_uint(buf: &mut [u8], mut v: u64) -> usize {
-    let mut tmp = [0u8; 20];
-    let mut i = tmp.len();
-    if v == 0 {
-        i -= 1;
-        tmp[i] = b'0';
-    }
-    while v > 0 {
-        i -= 1;
-        tmp[i] = b'0' + (v % 10) as u8;
-        v /= 10;
-    }
-    let s = &tmp[i..];
-    buf[..s.len()].copy_from_slice(s);
-    s.len()
-}
-
-fn set_mode_text() {
-    unsafe {
-        let (buf, n) = &mut *MODE_TEXT.0.get();
-        let mut i = 0;
-        i += put_uint(&mut buf[i..], fb::width() as u64);
-        buf[i] = b'x';
-        i += 1;
-        i += put_uint(&mut buf[i..], fb::height() as u64);
-        buf[i] = b'x';
-        i += 1;
-        i += put_uint(&mut buf[i..], if fb::is_linear() { fb::bpp() as u64 } else { 16 });
-        *n = i;
-    }
-}
-
-pub fn mode_text() -> &'static str {
-    unsafe {
-        let (buf, n) = &*MODE_TEXT.0.get();
-        core::str::from_utf8(&buf[..*n]).unwrap_or("?")
-    }
-}
-
-pub fn theme() -> Theme {
-    unsafe { (*s()).theme }
-}
-
 pub fn theme_fg() -> u8 {
-    if is_modern_ui() {
-        return LIGHT_GRAY;
-    }
-    unsafe {
-        match (*s()).theme {
-            Theme::Classic => BLACK,
-            Theme::Blue | Theme::Dark => WHITE,
-        }
-    }
+    LIGHT_GRAY
 }
 
 pub fn theme_bg() -> u8 {
-    if is_modern_ui() {
-        return BLACK;
-    }
-    unsafe {
-        match (*s()).theme {
-            Theme::Classic => WHITE,
-            Theme::Blue => BLUE,
-            Theme::Dark => BLACK,
-        }
-    }
-}
-
-pub fn set_theme(t: Theme) {
-    unsafe {
-        let p = s();
-        (*p).theme = t;
-        let bg = theme_bg();
-        let fg = theme_fg();
-        (*p).fg = fg;
-        (*p).bg = bg;
-        for y in BODY_TOP..=BODY_BOTTOM {
-            for x in 0..COLS {
-                if (*p).cells[y][x].bg == WHITE || (*p).cells[y][x].bg == BLUE || (*p).cells[y][x].bg == BLACK {
-                    (*p).cells[y][x].bg = bg;
-                }
-                if (*p).cells[y][x].fg == WHITE || (*p).cells[y][x].fg == BLACK {
-                    (*p).cells[y][x].fg = fg;
-                }
-            }
-        }
-    }
-    draw_chrome();
-    repaint();
+    BLACK
 }
 
 pub unsafe fn draw_cell(x: usize, y: usize) {
@@ -520,7 +336,7 @@ pub fn put_at_colored(x: usize, y: usize, ch: u8, fg: u8, bg: u8) {
     unsafe {
         (*s()).cells[y][x] = Cell { ch, fg, bg };
         draw_cell(x, y);
-        core::ptr::addr_of_mut!(BG_DIRTY).write(true);
+        
     }
 }
 
@@ -543,119 +359,21 @@ pub fn draw_text_at(x: usize, y: usize, text: &str, fg: u8) {
     }
 }
 
-pub fn draw_chrome() {
-    if is_modern_ui() {
-        return;
-    }
-    let th = theme();
-    let (menu_bg, menu_fg) = match th {
-        Theme::Classic => (BROWN, WHITE),
-        Theme::Blue => (LIGHT_GRAY, BLACK),
-        Theme::Dark => (DARK_GRAY, WHITE),
-    };
-
-    // Row 0: Top Menu Bar (TempleOS Gold/Brown Menu)
-    for x in 0..COLS {
-        put_at_colored(x, MENU_ROW, b' ', menu_fg, menu_bg);
-    }
-    draw_text_at_colored(1, MENU_ROW, "[Menu]", YELLOW, menu_bg);
-    draw_text_at_colored(8, MENU_ROW, "[File]", menu_fg, menu_bg);
-    draw_text_at_colored(15, MENU_ROW, "[Edit]", menu_fg, menu_bg);
-    draw_text_at_colored(22, MENU_ROW, "[Doc]", menu_fg, menu_bg);
-    draw_text_at_colored(28, MENU_ROW, "[Sound]", menu_fg, menu_bg);
-    draw_text_at_colored(36, MENU_ROW, "[Demos]", menu_fg, menu_bg);
-    draw_text_at_colored(44, MENU_ROW, "[Theme]", menu_fg, menu_bg);
-    draw_text_at_colored(52, MENU_ROW, "[Help]", menu_fg, menu_bg);
-
-    let mut info_buf = [0u8; 24];
-    let right_info = info_str(&mut info_buf);
-    if COLS > right_info.len() + 2 {
-        draw_text_at_colored(COLS - right_info.len() - 1, MENU_ROW, right_info, YELLOW, menu_bg);
-    }
-
-    // Row 1: Window Frame Header
-    // CP437 box drawing: ┌ (0xda), ─ (0xc4), ┐ (0xbf), │ (0xb3), └ (0xc0), ┘ (0xd9)
-    let frame_fg = match th {
-        Theme::Classic => BLUE,
-        Theme::Blue => LIGHT_CYAN,
-        Theme::Dark => DARK_GRAY,
-    };
-    let bg = theme_bg();
-    put_at_colored(0, TITLE_ROW, 0xda, frame_fg, bg); // '┌'
-    for x in 1..COLS - 1 {
-        put_at_colored(x, TITLE_ROW, 0xc4, frame_fg, bg); // '─'
-    }
-    put_at_colored(COLS - 1, TITLE_ROW, 0xbf, frame_fg, bg); // '┐'
-
-    let (title_fg, close_fg) = match th {
-        Theme::Classic => (RED, RED),
-        Theme::Blue => (YELLOW, LIGHT_RED),
-        Theme::Dark => (WHITE, LIGHT_RED),
-    };
-
-    let title_prefix = " [ ";
-    let title = "C:/Home/CommandLine";
-    let title_suffix = " ] ";
-    let col = 3;
-    draw_text_at_colored(col, TITLE_ROW, title_prefix, frame_fg, bg);
-    draw_text_at_colored(col + title_prefix.len(), TITLE_ROW, title, title_fg, bg);
-    draw_text_at_colored(col + title_prefix.len() + title.len(), TITLE_ROW, title_suffix, frame_fg, bg);
-
-    let close_box = "[X]";
-    if COLS > close_box.len() + 3 {
-        draw_text_at_colored(COLS - close_box.len() - 2, TITLE_ROW, close_box, close_fg, bg);
-    }
-
-    status_bar();
-}
-
-pub fn status_bar() {
-    if is_modern_ui() {
-        return;
-    }
-    let th = theme();
-    let (stat_bg, stat_fg) = match th {
-        Theme::Classic => (LIGHT_GRAY, BLACK),
-        Theme::Blue => (DARK_GRAY, LIGHT_GRAY),
-        Theme::Dark => (DARK_GRAY, LIGHT_GRAY),
-    };
-
-    for x in 0..COLS {
-        put_at_colored(x, STATUS_ROW, b' ', stat_fg, stat_bg);
-    }
-    draw_text_at_colored(1, STATUS_ROW, "READY", RED, stat_bg);
-    draw_text_at_colored(8, STATUS_ROW, "F1: Help", BLACK, stat_bg);
-    draw_text_at_colored(18, STATUS_ROW, "^T: DolDoc", BLACK, stat_bg);
-
-    let cwd = crate::vfs::cwd_str();
-    draw_text_at_colored(30, STATUS_ROW, cwd, BLUE, stat_bg);
-
-    let mt = mode_text();
-    let suffix = "  ring 0";
-    let col = COLS - (mt.len() + suffix.len()) - 1;
-    draw_text_at_colored(col, STATUS_ROW, mt, DARK_GRAY, stat_bg);
-    draw_text_at_colored(col + mt.len(), STATUS_ROW, suffix, DARK_GRAY, stat_bg);
-}
-
 pub fn init() {
-    set_mode_text();
     unsafe {
         let p = s();
-        let bg = theme_bg();
-        let fg = theme_fg();
         for y in 0..ROWS {
             for x in 0..COLS {
-                (*p).cells[y][x] = Cell { ch: b' ', fg, bg };
+                (*p).cells[y][x] = EMPTY_CELL;
             }
         }
         (*p).x = 0;
-        (*p).y = BODY_TOP;
-        (*p).fg = fg;
-        (*p).bg = bg;
+        (*p).y = 0;
+        (*p).fg = LIGHT_GRAY;
+        (*p).bg = BLACK;
         (*p).cur_x = 0;
-        (*p).cur_y = BODY_TOP;
+        (*p).cur_y = 0;
     }
-    draw_chrome();
     repaint();
 }
 
@@ -731,7 +449,7 @@ pub fn newline() {
         }
         let p = s();
         (*p).x = 0;
-        if (*p).y >= BODY_BOTTOM {
+        if (*p).y >= ROWS - 1 {
             scroll();
         } else {
             (*p).y += 1;
@@ -772,19 +490,15 @@ pub fn scroll() {
         let p = s();
         let def_bg = (*p).bg;
         let def_fg = (*p).fg;
-        for y in BODY_TOP..BODY_BOTTOM {
+        for y in 0..ROWS.saturating_sub(1) {
             for x in 0..COLS {
                 (*p).cells[y][x] = (*p).cells[y + 1][x];
             }
         }
         for x in 0..COLS {
-            (*p).cells[BODY_BOTTOM][x] = Cell {
-                ch: b' ',
-                fg: def_fg,
-                bg: def_bg,
-            };
+            (*p).cells[ROWS - 1][x] = Cell { ch: b' ', fg: def_fg, bg: def_bg };
         }
-        (*p).y = BODY_BOTTOM;
+        (*p).y = ROWS - 1;
         (*p).x = 0;
     }
     repaint();
@@ -868,7 +582,7 @@ pub fn put_char_colored(c: u8, fg: u8, bg: u8) {
                 let p = s();
                 (*p).cells[(*p).y][(*p).x] = Cell { ch: c, fg, bg };
                 draw_cell((*p).x, (*p).y);
-                core::ptr::addr_of_mut!(BG_DIRTY).write(true);
+                
                 (*p).x += 1;
                 if (*p).x >= COLS {
                     newline();
@@ -939,58 +653,33 @@ pub fn print_hex64(v: u64) {
 
 
 pub fn clear() {
-    if in_target() {
-        // window-buffer mode: only clear the private buffer
-        unsafe {
+    unsafe {
+        if in_target() {
             let t = core::ptr::addr_of!(TGT).read();
             let (w, h) = (
                 core::ptr::addr_of!(TGT_W).read(),
                 core::ptr::addr_of!(TGT_H).read(),
             );
-            let bg = if is_modern_ui() { BLACK } else { theme_bg() };
-            let fg = if is_modern_ui() { LIGHT_GRAY } else { theme_fg() };
             for i in 0..w * h {
-                *t.add(i) = Cell { ch: b' ', fg, bg };
+                *t.add(i) = EMPTY_CELL;
             }
+            core::ptr::addr_of_mut!(TGT_CX).write(0);
+            core::ptr::addr_of_mut!(TGT_CY).write(0);
+            return;
         }
-        return;
-    }
-    if is_modern_ui() {
-        unsafe {
-            let p = s();
-            for y in 0..ROWS {
-                for x in 0..COLS {
-                    (*p).cells[y][x] = Cell { ch: b' ', fg: LIGHT_GRAY, bg: BLACK };
-                }
-            }
-            (*p).x = 0;
-            (*p).y = 0;
-            (*p).fg = LIGHT_GRAY;
-            (*p).bg = BLACK;
-            (*p).cur_x = 0;
-            (*p).cur_y = 0;
-        }
-        repaint();
-        return;
-    }
-    unsafe {
         let p = s();
-        let bg = theme_bg();
-        let fg = theme_fg();
-        for y in BODY_TOP..=BODY_BOTTOM {
+        for y in 0..ROWS {
             for x in 0..COLS {
-                (*p).cells[y][x] = Cell { ch: b' ', fg, bg };
+                (*p).cells[y][x] = EMPTY_CELL;
             }
         }
         (*p).x = 0;
-        (*p).y = BODY_TOP;
-        (*p).fg = fg;
-        (*p).bg = bg;
+        (*p).y = 0;
+        (*p).fg = LIGHT_GRAY;
+        (*p).bg = BLACK;
         (*p).cur_x = 0;
-        (*p).cur_y = BODY_TOP;
-        core::ptr::addr_of_mut!(BG_DIRTY).write(true);
+        (*p).cur_y = 0;
     }
-    draw_chrome();
     repaint();
 }
 
