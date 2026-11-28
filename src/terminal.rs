@@ -7,12 +7,68 @@ use crate::vfs;
 
 const W: usize = 76;
 const H: usize = 22;
+const HISTORY: usize = 256;
 
 static mut BUF: [Cell; W * H] = [Cell {
     ch: b' ',
     fg: term::LIGHT_GRAY,
     bg: term::BLACK,
 }; W * H];
+
+static mut VIEW: [Cell; W * H] = [Cell { ch: b' ', fg: term::LIGHT_GRAY, bg: term::BLACK }; W * H];
+static mut HIST: [[Cell; W]; HISTORY] = [[Cell { ch: b' ', fg: term::LIGHT_GRAY, bg: term::BLACK }; W]; HISTORY];
+static mut HIST_HEAD: usize = 0;
+static mut HIST_LEN: usize = 0;
+static mut VIEW_OFFSET: usize = 0;
+
+pub fn capture_scrolled_line(ptr: *mut Cell) {
+    unsafe {
+        if ptr != core::ptr::addr_of_mut!(BUF) as *mut Cell { return; }
+        let head = *core::ptr::addr_of!(HIST_HEAD);
+        core::ptr::copy_nonoverlapping(ptr, (*core::ptr::addr_of_mut!(HIST)).as_mut_ptr().add(head).cast::<Cell>(), W);
+        core::ptr::addr_of_mut!(HIST_HEAD).write((head + 1) % HISTORY);
+        let len = *core::ptr::addr_of!(HIST_LEN);
+        core::ptr::addr_of_mut!(HIST_LEN).write((len + 1).min(HISTORY));
+    }
+}
+
+pub fn win_target_buffer() -> *mut Cell { core::ptr::addr_of_mut!(BUF) as *mut Cell }
+
+pub fn scroll_wheel(delta: i8) {
+    unsafe {
+        let off = *core::ptr::addr_of!(VIEW_OFFSET);
+        let len = *core::ptr::addr_of!(HIST_LEN);
+        let next = if delta > 0 { off.saturating_add((delta as usize) * 3).min(len) }
+                   else { off.saturating_sub((delta.unsigned_abs() as usize) * 3) };
+        core::ptr::addr_of_mut!(VIEW_OFFSET).write(next);
+        refresh_view();
+    }
+}
+
+unsafe fn refresh_view() {
+    let off = *core::ptr::addr_of!(VIEW_OFFSET);
+    let len = *core::ptr::addr_of!(HIST_LEN);
+    let head = *core::ptr::addr_of!(HIST_HEAD);
+    let hist = core::ptr::addr_of!(HIST);
+    let view = core::ptr::addr_of_mut!(VIEW) as *mut Cell;
+    let live = core::ptr::addr_of!(BUF) as *const Cell;
+    let available = len.min(HISTORY);
+    let first = available.saturating_sub(off).saturating_sub(H);
+    for row in 0..H {
+        let logical = first + row;
+        if logical < available {
+            let idx = (head + HISTORY - available + logical) % HISTORY;
+            core::ptr::copy_nonoverlapping((*hist)[idx].as_ptr(), view.add(row * W), W);
+        } else {
+            let live_row = logical - available;
+            if live_row < H {
+                core::ptr::copy_nonoverlapping(live.add(live_row * W), view.add(row * W), W);
+            } else {
+                for col in 0..W { *view.add(row * W + col) = Cell { ch:b' ', fg:term::LIGHT_GRAY, bg:term::BLACK }; }
+            }
+        }
+    }
+}
 
 struct State {
     input: [u8; shell::MAX_LINE],
@@ -39,7 +95,8 @@ pub fn win_size() -> (usize, usize) {
 }
 
 pub fn win_buffer() -> *mut Cell {
-    core::ptr::addr_of_mut!(BUF) as *mut Cell
+    unsafe { refresh_view(); }
+    core::ptr::addr_of_mut!(VIEW) as *mut Cell
 }
 
 
@@ -67,6 +124,9 @@ fn prompt() {
 pub fn win_open() {
     fill_bg();
     unsafe {
+        core::ptr::addr_of_mut!(HIST_HEAD).write(0);
+        core::ptr::addr_of_mut!(HIST_LEN).write(0);
+        core::ptr::addr_of_mut!(VIEW_OFFSET).write(0);
         let st = core::ptr::addr_of_mut!(ST);
         (*st).len = 0;
         (*st).input = [0; shell::MAX_LINE];
@@ -111,6 +171,7 @@ fn run_fullscreen(st: &mut State, cmd: &[u8]) {
     crate::wm::reset_desktop();
     term::begin_target(win_buffer(), W, H);
     fill_bg();
+    core::ptr::addr_of_mut!(VIEW_OFFSET).write(0);
     term::set_tgt_cursor(0, 0);
     prompt();
     let (cx, cy) = term::tgt_cursor();
