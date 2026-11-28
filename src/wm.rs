@@ -93,9 +93,7 @@ fn api(kind: Kind) -> AppApi {
     }
 }
 
-/// Open a window for `kind` (focus/raise if it already exists).
-/// In desktop mode this just adds the window; otherwise runs a blocking
-/// compositor loop until all windows close.
+/// Open or focus `kind` in the persistent desktop compositor.
 pub fn open(kind: Kind) {
     unsafe {
         let n = *core::ptr::addr_of!(N);
