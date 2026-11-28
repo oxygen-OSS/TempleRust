@@ -226,8 +226,8 @@ pub fn frame_wait() {
 }
 
 /// Idle from now until `remaining` TSC ticks have passed (`hlt`-based) or a
-/// *keystroke* is queued. IRQ0 is armed in PIT one-shot slices of at most
-/// 65535 ticks.
+/// *keystroke* is queued. The interrupt module performs the queue check and
+/// PIT arm atomically with respect to IRQ delivery.
 fn wait_early_released(remaining_start: u64) {
     if remaining_start == 0 {
         return;
@@ -236,15 +236,10 @@ fn wait_early_released(remaining_start: u64) {
     let t0 = unsafe { *core::ptr::addr_of!(LAST_FRAME) };
     let mut remaining = remaining_start;
     while remaining > 0 {
-        if crate::int::kb_pending() {
-            return;
-        }
         // remaining TSC ticks -> PIT ticks; slices capped at 65535
         let pit_ticks = (remaining * crate::int::PIT_HZ / (tsc_pm * 1000)).min(65535) as u16;
         if pit_ticks > 2 {
-            crate::int::pit_oneshot(pit_ticks);
-            core::hint::spin_loop(); // ordering fence into the idle wait
-            crate::int::idle();
+            crate::int::pit_wait(pit_ticks);
         }
         let elapsed = crate::shell::now().wrapping_sub(t0);
         remaining = remaining_start.saturating_sub(elapsed);

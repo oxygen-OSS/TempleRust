@@ -186,7 +186,7 @@ EXC_NOERR 16
 EXC_ERR   17
 EXC_NOERR 18
 EXC_NOERR 19
-EXC_NOERR 20
+EXC_ERR   20
 EXC_ERR   21
 EXC_NOERR 22
 EXC_NOERR 23
@@ -340,7 +340,7 @@ unsafe fn mouse_push(b: u8) {
 pub fn kb_pop() -> Option<u8> {
     unsafe {
         let mut flags: u64;
-        core::arch::asm!("pushfq; cli; pop {}", out(reg) flags, options(nomem, nostack));
+        core::arch::asm!("pushfq; cli; pop {}", out(reg) flags);
         let t = *core::ptr::addr_of!(KTAIL);
         let out = if *core::ptr::addr_of!(KHEAD) != t {
             let b = KBUF[t as usize % RING];
@@ -349,7 +349,7 @@ pub fn kb_pop() -> Option<u8> {
         } else {
             None
         };
-        core::arch::asm!("push {}; popfq", in(reg) flags, options(nomem, nostack));
+        core::arch::asm!("push {}; popfq", in(reg) flags);
         out
     }
 }
@@ -360,7 +360,7 @@ pub fn kb_pop() -> Option<u8> {
 pub fn mouse_drain() {
     unsafe {
         let mut flags: u64;
-        core::arch::asm!("pushfq; cli; pop {}", out(reg) flags, options(nomem, nostack));
+        core::arch::asm!("pushfq; cli; pop {}", out(reg) flags);
         // cap the work per frame; coalescing means dropped packets are
         // harmless (the cursor just moves straight to the newer position)
         for _ in 0..128 {
@@ -376,14 +376,14 @@ pub fn mouse_drain() {
                 kb_push(b);
             }
         }
-        core::arch::asm!("push {}; popfq", in(reg) flags, options(nomem, nostack));
+        core::arch::asm!("push {}; popfq", in(reg) flags);
     }
 }
 
 pub fn mouse_pop() -> Option<u8> {
     unsafe {
         let mut flags: u64;
-        core::arch::asm!("pushfq; cli; pop {}", out(reg) flags, options(nomem, nostack));
+        core::arch::asm!("pushfq; cli; pop {}", out(reg) flags);
         let t = *core::ptr::addr_of!(MTAIL);
         let out = if *core::ptr::addr_of!(MHEAD) != t {
             let b = MBUF[t as usize % RING];
@@ -392,7 +392,7 @@ pub fn mouse_pop() -> Option<u8> {
         } else {
             None
         };
-        core::arch::asm!("push {}; popfq", in(reg) flags, options(nomem, nostack));
+        core::arch::asm!("push {}; popfq", in(reg) flags);
         out
     }
 }
@@ -433,17 +433,42 @@ pub fn pit_oneshot(count: u16) {
     outb(0x40, (count >> 8) as u8);
 }
 
-/// Enable interrupts and sleep until *something* wakes us (PIT deadline,
-/// keypress, mouse packet). IF must already be on for `hlt` to be safe-yet-
-/// wakeable; the compiler barrier pair keeps the ordering tight.
-#[inline]
-pub fn idle() {
+/// Atomically check for queued keyboard input, arm the PIT, and sleep.
+///
+/// IF stays clear from the queue check through PIT programming. The final
+/// `sti; hlt` pair is deliberate: x86 defers maskable interrupt delivery
+/// until after the instruction following STI, so an IRQ arriving in this
+/// window cannot be consumed just before HLT and leave the CPU asleep.
+pub fn pit_wait(count: u16) -> bool {
     unsafe {
+        // events_on() has enabled IF before the desktop loop starts.
+        core::arch::asm!("cli");
+
+        let head = *core::ptr::addr_of!(KHEAD);
+        let tail = *core::ptr::addr_of!(KTAIL);
+        if head != tail {
+            core::arch::asm!("sti");
+            return false;
+        }
+
         core::arch::asm!(
+            "mov dx, 0x43",
+            "mov al, 0x30",
+            "out dx, al",
+            "mov dx, 0x40",
+            "mov ax, r8w",
+            "out dx, al",
+            "mov al, ah",
+            "out dx, al",
+            "sti",
             "hlt",
-            options(nomem, nostack)
+            in("r8") count,
+            out("rax") _,
+            out("rdx") _,
+            options(nostack)
         );
     }
+    true
 }
 
 /// Bring IF up. Everything before this runs as it always did (IF off).
