@@ -59,7 +59,7 @@ pub fn win_open() {
 }
 
 /// One frame: process input, draw the client into the window buffer.
-/// Returns true when the content changed (needs a reblit).
+/// Returns false only when the user requests that the window close.
 pub fn win_frame(
     focused: bool,
     key: Option<Key>,
@@ -144,7 +144,7 @@ pub fn win_frame(
             let s = &*core::ptr::addr_of!(STATE);
             draw_display(&s.expr[..s.expr_len], s.result);
         }
-        changed
+        true
     }
 }
 
