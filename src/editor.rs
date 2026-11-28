@@ -45,7 +45,6 @@ pub fn run_editor(path: &str) {
                     let content = core::str::from_utf8(&buf[..len]).unwrap_or("");
                     vfs::add_file(parent.as_str(), name.as_str(), content);
                     term::clear();
-                    term::status_bar();
                     term::set_fg(term::GREEN);
                     term::print_str("Saved \"");
                     term::print_str(path);
@@ -56,7 +55,6 @@ pub fn run_editor(path: &str) {
                 Key::Ctrl(b'q') => {
                     // Abort without saving
                     term::clear();
-                    term::status_bar();
                     term::set_fg(term::YELLOW);
                     term::print_str("Edit cancelled.\n");
                     term::set_fg(term::theme_fg());
@@ -179,17 +177,16 @@ fn move_down(buf: &[u8], idx: usize) -> usize {
 }
 
 fn draw_chrome(path: &str) {
-    // Title bar
+    // Editor-local header; the desktop itself is owned by the WM.
     for x in 0..term::COLS {
-        term::put_at_colored(x, 0, b' ', term::BLACK, term::LIGHT_GRAY);
+        term::put_at_colored(x, 0, b' ', term::LIGHT_GRAY, term::DARK_GRAY);
     }
-    term::draw_text_at_colored(1, 0, "[ Ed: ", term::BLACK, term::LIGHT_GRAY);
-    term::draw_text_at_colored(7, 0, path, term::RED, term::LIGHT_GRAY);
-    term::draw_text_at_colored(7 + path.len(), 0, " ]", term::BLACK, term::LIGHT_GRAY);
+    term::draw_text_at_colored(1, 0, "Editor: ", term::YELLOW, term::DARK_GRAY);
+    term::draw_text_at_colored(9, 0, path, term::WHITE, term::DARK_GRAY);
 
-    let right = "TempleOS DolDoc Editor";
+    let right = "TempleRust";
     if term::COLS > right.len() + 2 {
-        term::draw_text_at_colored(term::COLS - right.len() - 1, 0, right, term::DARK_GRAY, term::LIGHT_GRAY);
+        term::draw_text_at_colored(term::COLS - right.len() - 1, 0, right, term::LIGHT_CYAN, term::DARK_GRAY);
     }
 
     // Status bar
@@ -198,10 +195,10 @@ fn draw_chrome(path: &str) {
 
 fn update_status(line: usize, col: usize) {
     for x in 0..term::COLS {
-        term::put_at_colored(x, term::STATUS_ROW, b' ', term::WHITE, term::DARK_GRAY);
+        term::put_at_colored(x, term::APP_STATUS_ROW, b' ', term::WHITE, term::DARK_GRAY);
     }
     let hints = "<ESC>: Save & Exit   <CTRL-Q>: Abort   <CTRL-T>: Raw";
-    term::draw_text_at_colored(1, term::STATUS_ROW, hints, term::WHITE, term::DARK_GRAY);
+    term::draw_text_at_colored(1, term::APP_STATUS_ROW, hints, term::WHITE, term::DARK_GRAY);
 
     let mut pos_buf = [0u8; 32];
     let mut i = 0;
@@ -211,7 +208,7 @@ fn update_status(line: usize, col: usize) {
     i += put_num(&mut pos_buf[i..], col as u64);
     let s = core::str::from_utf8(&pos_buf[..i]).unwrap_or("");
     if term::COLS > s.len() + 2 {
-        term::draw_text_at_colored(term::COLS - s.len() - 1, term::STATUS_ROW, s, term::YELLOW, term::DARK_GRAY);
+        term::draw_text_at_colored(term::COLS - s.len() - 1, term::APP_STATUS_ROW, s, term::YELLOW, term::DARK_GRAY);
     }
 }
 
