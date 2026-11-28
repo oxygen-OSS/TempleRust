@@ -53,7 +53,7 @@ unsafe fn refresh_view() {
     let view = core::ptr::addr_of_mut!(VIEW) as *mut Cell;
     let live = core::ptr::addr_of!(BUF) as *const Cell;
     let available = len.min(HISTORY);
-    let first = available.saturating_sub(off).saturating_sub(H);
+    let first = available.saturating_sub(off);
     for row in 0..H {
         let logical = first + row;
         if logical < available {
