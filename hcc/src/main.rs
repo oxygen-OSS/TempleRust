@@ -352,7 +352,6 @@ struct Decl {
     ty: Ty,
     elems: u64,
     init: Option<Expr>,
-    line: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -406,9 +405,6 @@ impl P {
     }
     fn at_pun(&self, p: &str) -> bool {
         matches!(&self.peek().k, Tok::P(x) if x == p)
-    }
-    fn at_id(&self) -> bool {
-        matches!(self.peek().k, Tok::Idx(_))
     }
     fn at_type(&self) -> bool {
         matches!(&self.peek().k, Tok::Idx(x) if TYPES.contains(&x.as_str()))
@@ -481,7 +477,7 @@ impl P {
     }
 
     /// declarator after base type: `*p[10] = 0`
-    fn decl_one(&mut self, base: B, line: u32) -> Decl {
+    fn decl_one(&mut self, base: B) -> Decl {
         let mut ptr = false;
         while self.eat("*") {
             ptr = true;
@@ -496,7 +492,7 @@ impl P {
         if self.eat("=") {
             init = Some(self.assign_expr());
         }
-        Decl { name, ty: if ptr { Ty::P(base) } else { Ty::B(base) }, elems, init, line }
+        Decl { name, ty: if ptr { Ty::P(base) } else { Ty::B(base) }, elems, init }
     }
 
     fn stmt_or_block(&mut self, loop_ok: bool) -> St {
@@ -522,7 +518,7 @@ impl P {
             let b = self.type_base();
             let mut decls = Vec::new();
             loop {
-                let d = self.decl_one(b, ln);
+                let d = self.decl_one(b);
                 if d.init.is_some() && d.elems > 0 {
                     fail("array initializers are not supported (use assignment loops)", ln);
                 }
@@ -569,7 +565,7 @@ impl P {
                 St::Empty
             } else if self.at_type() {
                 let b = self.type_base();
-                let d = self.decl_one(b, ln);
+                let d = self.decl_one(b);
                 self.want(";");
                 St::Decl(d)
             } else {
@@ -640,7 +636,6 @@ impl P {
     }
 
     fn primary(&mut self) -> Expr {
-        let ln = self.peek().ln;
         match self.peek().k.clone() {
             Tok::N(v) => {
                 self.i += 1;
@@ -786,7 +781,6 @@ impl P {
                 let mut params = Vec::new();
                 if !self.at_pun(")") {
                     loop {
-                        let pln = self.peek().ln;
                         let pb = self.type_base();
                         let mut pptr = false;
                         while self.eat("*") {
@@ -871,7 +865,6 @@ fn bin_bp(op: &str) -> Option<u8> {
 enum Fix {
     Label { at: u32, end: u32, lbl: u32 },       // rel32 field at `at..at+4`, instr ends at `end`
     CallFn { at: u32, end: u32, idx: usize },    // E8 rel32 call to internal fn
-    CallApi { at: u32, end: u32, addr: u64 },    // E8 rel32 into fixed kernel address
     Abs { at: u32, addr: Abs },                  // 8-byte movabs imm64 (address of data)
 }
 
@@ -913,8 +906,6 @@ struct Cg {
     labels: HashMap<u32, u64>,
     next_label: u32,
 }
-
-const ARG_REGBITS: [u8; 6] = [7, 6, 2, 1, 0, 1]; // rdi rsi rdx rcx r8 r9
 
 impl Cg {
     fn new(
@@ -2002,7 +1993,6 @@ fn arg_reg(k: usize) -> (u8, u8) {
 
 struct Final<'g> {
     code_len: u64,
-    data: Vec<u8>,
     goff: Vec<u64>,
     soff: Vec<u64>,
     globals: &'g [Global],
@@ -2028,7 +2018,7 @@ fn finalize(mut cg: Cg) -> Vec<u8> {
         data.extend_from_slice(s);
     }
 
-    let fin = Final { code_len, data: data.clone(), goff, soff, globals: &cg.globals };
+    let fin = Final { code_len, goff, soff, globals: &cg.globals };
 
     // --- bake global initializers ---
     for (gi, g) in cg.globals.iter().enumerate() {
@@ -2078,10 +2068,6 @@ fn finalize(mut cg: Cg) -> Vec<u8> {
                 // HDR_LEN + end. HDR_LEN cancels — adding it here would call
                 // 16 bytes past every internal function.
                 let rel = cg.foff[idx] as i64 - end as i64;
-                cg.code[at as usize..at as usize + 4].copy_from_slice(&(rel as i32).to_le_bytes());
-            }
-            Fix::CallApi { at, end, addr } => {
-                let rel = (addr as i64) - (LOAD_BASE + HDR_LEN + end as u64) as i64;
                 cg.code[at as usize..at as usize + 4].copy_from_slice(&(rel as i32).to_le_bytes());
             }
             Fix::Abs { at, addr } => {
