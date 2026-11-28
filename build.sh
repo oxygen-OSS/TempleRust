@@ -10,6 +10,14 @@ ROOT="$(pwd)"
 
 mkdir -p build
 
+# The first kernel build includes this generated file before the app blobs exist.
+# Seed an empty manifest; step 4 replaces it with the compiled apps.
+if [ ! -f build/hcapps_data.rs ]; then
+    cat > build/hcapps_data.rs <<'EOF'
+static APPS: &[(&str, &[u8])] = &[];
+EOF
+fi
+
 echo "[1/6] kernel (pass 1: fixed HC_* addresses)"
 cargo build --release
 
