@@ -7,7 +7,7 @@ use crate::vfs;
 
 const W: usize = 76;
 const H: usize = 22;
-const HISTORY: usize = 256;
+const HISTORY: usize = 128;
 
 static mut BUF: [Cell; W * H] = [Cell {
     ch: b' ',
