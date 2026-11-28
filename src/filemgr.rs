@@ -66,7 +66,7 @@ pub fn win_open() {
 }
 
 /// One frame: process input, draw the client into the window buffer.
-/// Returns true when the content changed (needs a reblit).
+/// Returns false only when the user requests that the window close.
 pub fn win_frame(
     focused: bool,
     key: Option<Key>,
@@ -177,7 +177,7 @@ pub fn win_frame(
         if changed {
             draw_panes((*sp).dir_idx, (*sp).file_idx, (*sp).in_files);
         }
-        changed
+        true
     }
 }
 
