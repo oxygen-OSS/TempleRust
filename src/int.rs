@@ -462,7 +462,7 @@ pub fn pit_wait(count: u16) -> bool {
             "out dx, al",
             "sti",
             "hlt",
-            in("r8") count,
+            in("r8") (count as u64),
             out("rax") _,
             out("rdx") _,
             options(nostack)

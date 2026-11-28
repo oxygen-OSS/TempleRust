@@ -239,7 +239,9 @@ fn wait_early_released(remaining_start: u64) {
         // remaining TSC ticks -> PIT ticks; slices capped at 65535
         let pit_ticks = (remaining * crate::int::PIT_HZ / (tsc_pm * 1000)).min(65535) as u16;
         if pit_ticks > 2 {
-            crate::int::pit_wait(pit_ticks);
+            if !crate::int::pit_wait(pit_ticks) {
+                return; // input was already queued when IF was cleared
+            }
         }
         let elapsed = crate::shell::now().wrapping_sub(t0);
         remaining = remaining_start.saturating_sub(elapsed);
