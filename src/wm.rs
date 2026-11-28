@@ -1,6 +1,6 @@
 //! Minimal overlapping-window server (icewm-simple) + desktop shell.
 //!
-//! Painter's-algorithm compositor over a static desktop (black bg + panel).
+//! Painter's-algorithm compositor over a static desktop (white bg + panel).
 //! Apps live in movable windows with a one-cell title bar (drag to move,
 //! `[X]` to close, click to focus/raise). Each app draws into its own
 //! private cell buffer every frame via `term::begin_target()`, and the WM
@@ -168,7 +168,7 @@ unsafe fn close(i: usize) {
     core::ptr::addr_of_mut!(N).write(n - 1);
 }
 
-/// Desktop shell: black background, top panel, always-on compositor.
+/// Desktop shell: white background, top panel, always-on compositor.
 pub fn desktop_loop() -> ! {
     draw_desktop_base();
     term::snapshot_desktop();
@@ -186,11 +186,11 @@ pub fn reset_desktop() {
 }
 
 fn draw_desktop_base() {
-    // black desktop everywhere
-    let bg = term::BLACK;
+    // white desktop everywhere
+    let bg = term::WHITE;
     for y in 0..term::ROWS {
         for x in 0..term::COLS {
-            term::put_at_colored(x, y, b' ', term::LIGHT_GRAY, bg);
+            term::put_at_colored(x, y, b' ', term::BLACK, bg);
         }
     }
     draw_panel();
