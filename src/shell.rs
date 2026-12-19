@@ -275,7 +275,7 @@ pub fn execute(line: &[u8]) {
     } else if cmd.eq_ignore_ascii_case("TYPE") || cmd.eq_ignore_ascii_case("CAT") {
         cmd_type(arg);
     } else if cmd.eq_ignore_ascii_case("TED") || cmd.eq_ignore_ascii_case("EDIT") {
-        cmd_ted(arg);
+        cmd_ed(arg);
     } else if cmd.eq_ignore_ascii_case("DEL") || cmd.eq_ignore_ascii_case("RM") {
         cmd_del(arg);
     } else if cmd.eq_ignore_ascii_case("MKDIR") || cmd.eq_ignore_ascii_case("DIRMK") {
@@ -584,14 +584,14 @@ pub fn cmd_type(arg: &str) {
     }
 }
 
-fn cmd_ted(arg: &str) {
+fn cmd_ed(arg: &str) {
     if arg.is_empty() {
         term::set_fg(term::LIGHT_RED);
         term::print_str("usage: Ted(\"filename\");\n");
         term::set_fg(term::theme_fg());
         return;
     }
-    editor::run_ted(arg);
+    editor::run_editor(arg);
 }
 
 fn cmd_del(arg: &str) {
