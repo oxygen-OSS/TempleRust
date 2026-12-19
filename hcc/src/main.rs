@@ -907,6 +907,29 @@ struct Cg {
     next_label: u32,
 }
 
+fn count_ast_nodes(stmts: &[St]) -> usize {
+    let mut n = 0;
+    for s in stmts {
+        n += 1;
+        match s {
+            St::Blk(v) => n += count_ast_nodes(v),
+            St::If(_, t, e) => {
+                n += count_ast_nodes(std::slice::from_ref(t));
+                if let Some(e) = e {
+                    n += count_ast_nodes(std::slice::from_ref(e));
+                }
+            }
+            St::While(_, b) => n += count_ast_nodes(std::slice::from_ref(b)),
+            St::For(init, _, _, b) => {
+                n += count_ast_nodes(std::slice::from_ref(init));
+                n += count_ast_nodes(std::slice::from_ref(b));
+            }
+            _ => {}
+        }
+    }
+    n
+}
+
 impl Cg {
     fn new(
         fns: Vec<FnDef>,
@@ -939,8 +962,18 @@ impl Cg {
                 fail(&format!("duplicate global `{}`", g.name), g.line);
             }
         }
+        // Rough estimate: each function needs prologue+epilogue (~30 bytes)
+        // plus ~12 bytes per statement/expression node. Reserve up front to
+        // avoid reallocations during emission.
+        let mut est_code = 0u64;
+        for f in &fns {
+            est_code += 32; // prologue + epilogue
+            est_code += count_ast_nodes(&f.body) as u64 * 12;
+        }
+        let est_code = (est_code as usize).max(256).min(1 << 20);
+
         Cg {
-            code: Vec::new(),
+            code: Vec::with_capacity(est_code),
             foff: Vec::new(),
             fns,
             fmap,
@@ -1660,22 +1693,33 @@ impl Cg {
                 }
             }
             Expr::Call(n, args) => {
-                let v: Vec<Expr> = args.clone();
                 let name = n.clone();
-                self.emit_call(&name, &v);
+                self.emit_call(&name, args);
             }
             Expr::Cast(_, x) => self.eval(x),
             Expr::Neg(x) => {
+                if let Expr::Lit(v) = x.as_ref() {
+                    self.movabs((*v as i64).wrapping_neg() as u64);
+                    return;
+                }
                 self.eval(x);
                 self.bs(&[0x48, 0xF7, 0xD8]); // neg rax
             }
             Expr::Not(x) => {
+                if let Expr::Lit(v) = x.as_ref() {
+                    self.movabs(((*v) == 0) as u64);
+                    return;
+                }
                 self.eval(x);
                 self.test_rax();
                 self.bs(&[0x0F, 0x94, 0xC0]); // sete al
                 self.bs(&[0x48, 0x0F, 0xB6, 0xC0]); // movzx rax, al
             }
             Expr::Inv(x) => {
+                if let Expr::Lit(v) = x.as_ref() {
+                    self.movabs(!v);
+                    return;
+                }
                 self.eval(x);
                 self.bs(&[0x48, 0xF7, 0xD0]); // not rax
             }
@@ -1700,6 +1744,14 @@ impl Cg {
                 self.load_ptr(1, Ty::B(elem));
             }
             Expr::Bin(op, l, r) => {
+                // Constant folding: compute binops on two literals at compile
+                // time instead of emitting push/pop + apply_bin at runtime.
+                if let (Expr::Lit(a), Expr::Lit(b)) = (l.as_ref(), r.as_ref()) {
+                    if let Some(v) = const_val_bin(op.as_str(), *a, *b) {
+                        self.movabs(v);
+                        return;
+                    }
+                }
                 let lt = self.ety(l);
                 let rt = self.ety(r);
                 let op = op.clone();
@@ -1737,6 +1789,11 @@ impl Cg {
                 }
             }
             Expr::Log(is_and, l, r) => {
+                if let (Expr::Lit(a), Expr::Lit(b)) = (l.as_ref(), r.as_ref()) {
+                    let v = if *is_and { (*a != 0 && *b != 0) as u64 } else { (*a != 0 || *b != 0) as u64 };
+                    self.movabs(v);
+                    return;
+                }
                 let is_and = *is_and;
                 let lfalse = self.lab();
                 let lend = self.lab();
@@ -2101,6 +2158,41 @@ fn finalize(mut cg: Cg) -> Vec<u8> {
     blob.extend_from_slice(&cg.code);
     blob.extend_from_slice(&data);
     blob
+}
+
+fn const_val_bin(op: &str, a: u64, b: u64) -> Option<u64> {
+    let (x, y) = (a as i64, b as i64);
+    Some(
+        (match op {
+            "+" => x.wrapping_add(y),
+            "-" => x.wrapping_sub(y),
+            "*" => x.wrapping_mul(y),
+            "/" => {
+                if y == 0 {
+                    return None;
+                }
+                x / y
+            }
+            "%" => {
+                if y == 0 {
+                    return None;
+                }
+                x % y
+            }
+            "<<" => x << (y & 63),
+            ">>" => x >> (y & 63),
+            "&" => x & y,
+            "|" => x | y,
+            "^" => x ^ y,
+            "<" => (x < y) as i64,
+            "<=" => (x <= y) as i64,
+            ">" => (x > y) as i64,
+            ">=" => (x >= y) as i64,
+            "==" => (x == y) as i64,
+            "!=" => (x != y) as i64,
+            _ => return None,
+        }) as u64,
+    )
 }
 
 fn const_val(e: &Expr) -> Option<u64> {
