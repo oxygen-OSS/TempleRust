@@ -85,6 +85,30 @@ pub fn now() -> u64 {
     unsafe { core::arch::x86_64::_rdtsc() }
 }
 
+/// Park the CPU until the next interrupt (keyboard IRQ1 wakes it), then
+/// re-check the key ring. Fullscreen demos wait on this; spinning here
+/// would burn 100% of the CPU for an unbounded stretch of wall time.
+fn wait_key() {
+    while keyboard::poll().is_none() {
+        unsafe {
+            core::arch::asm!("hlt", options(nomem, nostack));
+        }
+    }
+}
+
+/// Sleep ~`ms` without burning CPU: chunked one-shot IRQ0 sleeps via
+/// `int::pit_wait` (a single PIT shot can only cover ~55 ms), waking early
+/// if a key arrives.
+fn sleep_ms(ms: u64) {
+    let start = now();
+    let target = tsc_per_ms().saturating_mul(ms);
+    while now().wrapping_sub(start) < target {
+        if !crate::int::pit_wait(50) {
+            break; // a key is already pending; don't sleep past it
+        }
+    }
+}
+
 // --- boot time ----------------------------------------------------------------
 
 static mut BOOT_TSC: u64 = 0;
@@ -807,16 +831,54 @@ pub fn demo_life() {
     let bg = term::theme_bg();
     let fg = term::LIGHT_GREEN;
 
+    // Initial full paint; afterwards only cells that changed get redrawn,
+    // which turns the per-frame fill_rect+glyph cost from ~2k cells down to
+    // whatever the generation actually flipped.
+    for y in 0..LIFE_H {
+        for x in 0..LIFE_W {
+            let ch = if grid[y][x] { 0xfe } else { b' ' }; // CP437 solid square
+            term::put_at_colored(x + 1, y + 2, ch, fg, bg);
+        }
+    }
+
     let mut auto = false;
 
     loop {
-        // Draw grid
+        // Compute next generation. Neighbour wrap-around is done with two
+        // branches instead of rem_euclid per neighbour (which lowers to a
+        // division -- 9 of them per cell before).
         for y in 0..LIFE_H {
+            let ym = if y == 0 { LIFE_H - 1 } else { y - 1 };
+            let yp = if y == LIFE_H - 1 { 0 } else { y + 1 };
             for x in 0..LIFE_W {
-                let ch = if grid[y][x] { 0xfe } else { b' ' }; // CP437 solid square
-                term::put_at_colored(x + 1, y + 2, ch, fg, bg);
+                let xm = if x == 0 { LIFE_W - 1 } else { x - 1 };
+                let xp = if x == LIFE_W - 1 { 0 } else { x + 1 };
+                let n = grid[ym][xm] as u8
+                    + grid[ym][x] as u8
+                    + grid[ym][xp] as u8
+                    + grid[y][xm] as u8
+                    + grid[y][xp] as u8
+                    + grid[yp][xm] as u8
+                    + grid[yp][x] as u8
+                    + grid[yp][xp] as u8;
+                next[y][x] = if grid[y][x] {
+                    n == 2 || n == 3
+                } else {
+                    n == 3
+                };
             }
         }
+
+        // Redraw only the cells that changed state
+        for y in 0..LIFE_H {
+            for x in 0..LIFE_W {
+                if next[y][x] != grid[y][x] {
+                    let ch = if next[y][x] { 0xfe } else { b' ' };
+                    term::put_at_colored(x + 1, y + 2, ch, fg, bg);
+                }
+            }
+        }
+        core::mem::swap(&mut grid, &mut next);
 
         if let Some(key) = keyboard::poll() {
             match key {
@@ -831,46 +893,23 @@ pub fn demo_life() {
                             grid[y][x] = (rng & 0x7) == 0;
                         }
                     }
+                    // randomize wipes the screen, so repaint everything
+                    for y in 0..LIFE_H {
+                        for x in 0..LIFE_W {
+                            let ch = if grid[y][x] { 0xfe } else { b' ' };
+                            term::put_at_colored(x + 1, y + 2, ch, fg, bg);
+                        }
+                    }
                 }
                 _ => {}
             }
         }
 
-        // Compute next generation
-        for y in 0..LIFE_H {
-            for x in 0..LIFE_W {
-                let mut neighbors = 0;
-                for dy in [-1isize, 0, 1] {
-                    for dx in [-1isize, 0, 1] {
-                        if dy == 0 && dx == 0 {
-                            continue;
-                        }
-                        let ny = (y as isize + dy).rem_euclid(LIFE_H as isize) as usize;
-                        let nx = (x as isize + dx).rem_euclid(LIFE_W as isize) as usize;
-                        if grid[ny][nx] {
-                            neighbors += 1;
-                        }
-                    }
-                }
-                next[y][x] = if grid[y][x] {
-                    neighbors == 2 || neighbors == 3
-                } else {
-                    neighbors == 3
-                };
-            }
-        }
-        grid = next;
-
-        // Delay
+        // Sleep until the next generation deadline. The one-shot PIT shot
+        // (or an early keypress) wakes the CPU instead of burning cycles in
+        // a TSC spin.
         let delay_ms = if auto { 80 } else { 200 };
-        let start = now();
-        let target = tsc_per_ms() * delay_ms;
-        while now().wrapping_sub(start) < target {
-            if keyboard::poll().is_some() {
-                break;
-            }
-            core::hint::spin_loop();
-        }
+        sleep_ms(delay_ms);
     }
 
     term::clear();
@@ -907,9 +946,7 @@ pub fn demo_lines() {
         term::put_at_colored(25 + i * 2 + 1, 17, 0xdb, c, bg);
     }
 
-    while keyboard::poll().is_none() {
-        core::hint::spin_loop();
-    }
+    wait_key();
     term::clear();
 }
 
@@ -1020,9 +1057,6 @@ pub fn snake() {
     let mut dir = Dir::Right;
     let mut pending = Dir::Right;
     let mut score = 0i64;
-    let mut last = now();
-    let step = tsc_per_ms() * 140;
-
     term::draw_text_at_colored(1, term::APP_STATUS_ROW, "SNAKE  score ", term::YELLOW, term::DARK_GRAY);
     draw_num_at(14, term::APP_STATUS_ROW, score, term::YELLOW, term::DARK_GRAY);
     term::draw_text_at_colored(20, term::APP_STATUS_ROW, "arrows move, Q quits", term::LIGHT_GRAY, term::DARK_GRAY);
@@ -1039,12 +1073,9 @@ pub fn snake() {
             }
         }
 
-        let t = now();
-        if t.wrapping_sub(last) < step {
-            core::hint::spin_loop();
-            continue;
-        }
-        last = t;
+        // Sleep until the next move; arrow keys wake the CPU early via
+        // IRQ1 inside pit_wait, so no TSC spinning here either.
+        sleep_ms(140);
         dir = pending;
 
         let (mut nx, mut ny) = unsafe { (SNAKE_X[0] as usize, SNAKE_Y[0] as usize) };
@@ -1122,9 +1153,7 @@ fn game_over(score: i64, quit: bool) {
     term::draw_text_at_colored(x - 3, y + 1, "score", term::theme_fg(), bg);
     draw_num_at(x + 3, y + 1, score, term::YELLOW, bg);
     term::draw_text_at_colored(x - 8, y + 3, "press any key to return", term::DARK_GRAY, bg);
-    while keyboard::poll().is_none() {
-        core::hint::spin_loop();
-    }
+    wait_key();
     term::clear();
 }
 
