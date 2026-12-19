@@ -269,6 +269,7 @@ pub fn snapshot_desktop() {
 }
 
 /// Restore screen cells from the desktop snapshot (no draw).
+#[allow(dead_code)]
 pub fn restore_desktop() {
     unsafe {
         (*s()).cells = *core::ptr::addr_of!(DESK);
@@ -426,11 +427,8 @@ pub fn repaint() {
     }
 }
 
-/// Copy desktop buffer to screen cells (no framebuffer draw).
-
 /// Blit window buffer into screen cells without drawing to framebuffer.
-
-/// Blit window buffer into screen cells without drawing to framebuffer.
+#[allow(dead_code)]
 pub fn blit_cells_to_screen(buf: *const Cell, w: usize, h: usize, dx: isize, dy: isize) {
     unsafe {
         let p = s();
