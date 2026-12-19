@@ -78,8 +78,8 @@ Hierarchical in-memory virtual filesystem structured as `C:/`:
 - `C:/Apps/`: applications and code headers (`Snake.HC`, `Life.HC`).
 - `C:/Demo/`: audio and demo scripts (`Speaker.HC`).
 
-### 5. Interactive DolDoc Editor (`Ed`)
-Launch with `Ed("filename");` to edit files in full-screen:
+### 5. Interactive DolDoc Editor (`Ted`)
+Launch with `Ted("filename");` to edit files in full-screen:
 - Arrow keys, Home, End navigation.
 - Typing, Enter, Backspace editing.
 - `<ESC>` saves changes to the VFS and exits; `<CTRL-Q>` aborts.
@@ -130,7 +130,7 @@ hcc/target/release/hcc apps/Hello.HC build/apps/Hello.bin --api build/kernel_api
 | `Cd;` / `Cd("path");` | change working directory |
 | `Pwd;` | print current directory |
 | `Type("file");` / `Cat("file");` | render text or DolDoc file |
-| `Ed("file");` | open interactive DolDoc text editor |
+| `Ted("file");` | open interactive DolDoc text editor |
 | `Del("file");` | delete a file |
 | `MkDir("path");` | create a directory |
 | `Beep;` | play system beep |
@@ -181,7 +181,7 @@ Bare integer expressions are evaluated directly (e.g. `(2+3)*4;`).
 | `src/doldoc.rs` | DolDoc hypertext markup parser and renderer |
 | `src/sound.rs` | PC speaker sound driver and music macro interpreter |
 | `src/vfs.rs` | contiguous RedSea-style virtual filesystem and docs |
-| `src/editor.rs` | full-screen DolDoc text editor (`Ed`) |
+| `src/editor.rs` | full-screen DolDoc text editor (`Ted`) |
 | `src/keyboard.rs` | PS/2 keyboard driver (IRQ-fed ring buffer, scancode set 1, Ctrl/Alt/F-keys) |
 | `src/int.rs` | IDT, remapped 8259 PIC, PS/2 IRQ rings, and the PIT one-shot that wakes the idle loop |
 | `src/shell.rs` | HolyC REPL, command dispatcher, and mini-games |

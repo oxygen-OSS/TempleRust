@@ -274,8 +274,8 @@ pub fn execute(line: &[u8]) {
         term::set_fg(term::theme_fg());
     } else if cmd.eq_ignore_ascii_case("TYPE") || cmd.eq_ignore_ascii_case("CAT") {
         cmd_type(arg);
-    } else if cmd.eq_ignore_ascii_case("ED") || cmd.eq_ignore_ascii_case("EDIT") {
-        cmd_ed(arg);
+    } else if cmd.eq_ignore_ascii_case("TED") || cmd.eq_ignore_ascii_case("EDIT") {
+        cmd_ted(arg);
     } else if cmd.eq_ignore_ascii_case("DEL") || cmd.eq_ignore_ascii_case("RM") {
         cmd_del(arg);
     } else if cmd.eq_ignore_ascii_case("MKDIR") || cmd.eq_ignore_ascii_case("DIRMK") {
@@ -584,14 +584,14 @@ pub fn cmd_type(arg: &str) {
     }
 }
 
-fn cmd_ed(arg: &str) {
+fn cmd_ted(arg: &str) {
     if arg.is_empty() {
         term::set_fg(term::LIGHT_RED);
-        term::print_str("usage: Ed(\"filename\");\n");
+        term::print_str("usage: Ted(\"filename\");\n");
         term::set_fg(term::theme_fg());
         return;
     }
-    editor::run_editor(arg);
+    editor::run_ted(arg);
 }
 
 fn cmd_del(arg: &str) {
@@ -709,7 +709,7 @@ $FG,YELLOW$Features:$FG,WHITE$\n\
 * Full 256-glyph CP437 character set with classic box-drawing frames.\n\
 * Real PC speaker tone generator and music macro player.\n\
 * Contiguous in-memory RedSea virtual filesystem.\n\
-* Interactive DolDoc text editor (Ed).\n\
+* Interactive DolDoc text editor (Ted).\n\
 * Conway's Game of Life and Snake mini-games.\n",
     );
 }

@@ -1,4 +1,4 @@
-//! Interactive DolDoc full-screen text editor ("Ed").
+//! Interactive DolDoc full-screen text editor ("Ted").
 //!
 //! Controls:
 //!   Arrow keys: navigate
@@ -22,7 +22,7 @@ const EDIT_TOP: usize = 1;
 const EDIT_BOTTOM: usize = 28;
 const EDIT_ROWS: usize = EDIT_BOTTOM - EDIT_TOP + 1; // 28 rows
 
-pub fn run_editor(path: &str) {
+pub fn run_ted(path: &str) {
     let mut buf = [0u8; EDIT_MAX];
     let mut len = 0;
 

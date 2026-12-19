@@ -121,7 +121,7 @@ pub fn win_frame(
                             get_file_name_at(DIRS[(*sp).dir_idx], (*sp).file_idx)
                         {
                             open_fullscreen_modal();
-                            editor::run_editor(name);
+                            editor::run_ted(name);
                             restore_after_modal(sp);
                             changed = true;
                         }
@@ -139,7 +139,7 @@ pub fn win_frame(
                         if let Some(name) = get_file_name_at(DIRS[(*sp).dir_idx], (*sp).file_idx)
                         {
                             open_fullscreen_modal();
-                            editor::run_editor(name);
+                            editor::run_ted(name);
                             restore_after_modal(sp);
                             changed = true;
                         }

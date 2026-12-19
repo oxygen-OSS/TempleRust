@@ -139,7 +139,7 @@ $FG,LTGREEN$Graphical Applications (GUIs):$FG,WHITE$\n\
   $FG,YELLOW$FileMgr;         $FG,WHITE$Dual-pane graphical file manager with mouse support\n\
   $FG,YELLOW$CalcGui;         $FG,WHITE$Interactive windowed desktop calculator\n\
   $FG,YELLOW$SysMon;          $FG,WHITE$Live system monitor: uptime, FPS, IRQ meters\n\
-  $FG,YELLOW$Ed(\"file\");      $FG,WHITE$Interactive DolDoc full-screen text editor\n\n\
+  $FG,YELLOW$Ted(\"file\");      $FG,WHITE$Interactive DolDoc full-screen text editor\n\n\
 $FG,LTGREEN$File Navigation:$FG,WHITE$\n\
   $FG,YELLOW$Dir;            $FG,WHITE$List directory contents with DolDoc links\n\
   $FG,YELLOW$Cd(\"path\");      $FG,WHITE$Change directory (e.g. Cd(\"C:/Doc\"); Cd(\"..\");)\n\
@@ -176,7 +176,7 @@ $FG,LTGREEN$Demos & Games:$FG,WHITE$\n\
         "Notes.DD",
         "$FG,YELLOW$$TX+CX,\"=== USER SCRATCHPAD ===\"$\n\n\
 $FG,LTBLUE$Welcome to TempleRust!$FG,WHITE$\n\
-Use $FG,YELLOW$Ed(\"Notes.DD\");$FG,WHITE$ to edit this document in real time.\n\
+Use $FG,YELLOW$Ted(\"Notes.DD\");$FG,WHITE$ to edit this document in real time.\n\
 Press $FG,YELLOW$<ESC>$FG,WHITE$ inside the editor to save and exit.\n\n\
 $MA,\"Open Help\",LM=\"Help;\"$\n",
     );
