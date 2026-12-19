@@ -497,11 +497,11 @@ pub fn frame() {
 
         // --- composite ----------------------------------------------------
         n = *core::ptr::addr_of!(N);
-        term::restore_desktop();
-        // refresh panel info on the restored desktop
-        draw_panel();
-        // repaint draws desktop + panel to framebuffer
-        term::repaint();
+        // Draw desktop + panel directly to framebuffer in one pass.
+        // No repaint() here — that would draw desktop-only first, then windows
+        // pop in on top, causing flicker. draw_desktop_base() fills the screen,
+        // draw_panel() adds the top bar; windows are layered on top below.
+        draw_desktop_base();
         // draw each window directly to the framebuffer at its pixel position
         // (bottom to top, painter's algorithm — same as cell blitting)
         for i in 0..n {
