@@ -97,8 +97,9 @@ host**, so no compiler has to live in the kernel:
 
 ```sh
 ./build.sh            # two-pass: harvest HC_* addresses, compile apps, embed
+rustc tools/blobhost.rs -o tools/blobhost   # one-time host harness build
 hcc/target/release/hcc apps/Hello.HC build/apps/Hello.bin --api build/kernel_api.nm
-./build/blobhost build/apps/Hello.bin build/kernel_api.nm   # host-side test run
+./tools/blobhost build/apps/Hello.bin build/kernel_api.nm   # host-side test run
 ```
 
 - `apps/*.HC` → flat `HC01` blobs (16-byte header: magic, entry offset, total
@@ -189,8 +190,8 @@ Bare integer expressions are evaluated directly (e.g. `(2+3)*4;`).
 | `src/hcapps.rs` | blob registry and `Run` loader (`Run;` / `Run Name;`) |
 | `hcc/src/main.rs` | host-side AOT HolyC compiler (lexer/parser/x86-64 codegen) |
 | `apps/*.HC` | HolyC app sources, compiled to flat blobs at build time |
-| `tools/blobhost.c` | runs a compiled blob natively for host-side validation |
+| `tools/blobhost.rs` | runs a compiled blob natively for host-side validation |
 | `build/kernel_api.nm` | generated `HC_*` symbol/address table from pass-1 link |
 | `build/hcapps_data.rs` | generated manifest embedding app blobs in the kernel |
 | `src/font.rs` | complete 256-glyph CP437 VGA font |
-| `tools/mkfont.py` | extracts 256 glyphs from `alt-8x16` console font |
+| `tools/mkfont.rs` | extracts 256 glyphs from `alt-8x16` console font |
