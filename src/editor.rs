@@ -4,9 +4,13 @@
 //!   Arrow keys: navigate
 //!   Typing: insert characters
 //!   Enter: insert newline
-//!   Backspace: delete character
+//!   Backspace: delete character before cursor
+//!   Delete: delete character at cursor
+//!   Tab: insert tab character
+//!   PageUp/PageDown: scroll a full page
 //!   <ESC>: save changes to VFS and exit
 //!   <CTRL-Q>: exit without saving
+//!   <CTRL-S>: save and keep editing
 //!   <CTRL-T>: toggle raw DolDoc display
 
 use crate::keyboard::{self, Key};
@@ -31,19 +35,19 @@ pub fn run_editor(path: &str) {
 
     let mut cursor_idx: usize = len;
     let mut scroll_line: usize = 0;
+    let mut scroll_col: usize = 0;
+    let mut dirty: bool = false;
 
     term::clear();
-    draw_chrome(path);
-    render_text(&buf[..len], cursor_idx, &mut scroll_line);
+    draw_chrome(path, dirty);
+    render_text(&buf[..len], cursor_idx, &mut scroll_line, &mut scroll_col, path, dirty);
 
     loop {
         if let Some(key) = keyboard::poll() {
             match key {
                 Key::Esc => {
                     // Save and exit
-                    let (parent, name) = vfs::resolve_path(path);
-                    let content = core::str::from_utf8(&buf[..len]).unwrap_or("");
-                    vfs::add_file(parent.as_str(), name.as_str(), content);
+                    let _ = save_file(path, &buf[..len]);
                     term::clear();
                     term::set_fg(term::GREEN);
                     term::print_str("Saved \"");
@@ -60,9 +64,24 @@ pub fn run_editor(path: &str) {
                     term::set_fg(term::theme_fg());
                     return;
                 }
+                Key::Ctrl(b's') => {
+                    // Save and keep editing
+                    if save_file(path, &buf[..len]) {
+                        dirty = false;
+                        term::set_fg(term::GREEN);
+                        term::print_str("\nSaved.\n");
+                        term::set_fg(term::theme_fg());
+                    } else {
+                        term::set_fg(term::LIGHT_RED);
+                        term::print_str("\nSave failed.\n");
+                        term::set_fg(term::theme_fg());
+                    }
+                    draw_chrome(path, dirty);
+                    render_text(&buf[..len], cursor_idx, &mut scroll_line, &mut scroll_col, path, dirty);
+                }
                 Key::Ctrl(b't') => {
                     crate::doldoc::toggle_raw();
-                    render_text(&buf[..len], cursor_idx, &mut scroll_line);
+                    render_text(&buf[..len], cursor_idx, &mut scroll_line, &mut scroll_col, path, dirty);
                 }
                 Key::Char(c) => {
                     if len < EDIT_MAX - 1 {
@@ -75,7 +94,8 @@ pub fn run_editor(path: &str) {
                         buf[cursor_idx] = c;
                         len += 1;
                         cursor_idx += 1;
-                        render_text(&buf[..len], cursor_idx, &mut scroll_line);
+                        dirty = true;
+                        render_text(&buf[..len], cursor_idx, &mut scroll_line, &mut scroll_col, path, dirty);
                     }
                 }
                 Key::Enter => {
@@ -88,7 +108,8 @@ pub fn run_editor(path: &str) {
                         buf[cursor_idx] = b'\n';
                         len += 1;
                         cursor_idx += 1;
-                        render_text(&buf[..len], cursor_idx, &mut scroll_line);
+                        dirty = true;
+                        render_text(&buf[..len], cursor_idx, &mut scroll_line, &mut scroll_col, path, dirty);
                     }
                 }
                 Key::Backspace => {
@@ -98,42 +119,85 @@ pub fn run_editor(path: &str) {
                             buf[i] = buf[i + 1];
                         }
                         len -= 1;
-                        render_text(&buf[..len], cursor_idx, &mut scroll_line);
+                        dirty = true;
+                        render_text(&buf[..len], cursor_idx, &mut scroll_line, &mut scroll_col, path, dirty);
+                    }
+                }
+                Key::Delete => {
+                    if cursor_idx < len {
+                        for i in cursor_idx..len - 1 {
+                            buf[i] = buf[i + 1];
+                        }
+                        len -= 1;
+                        dirty = true;
+                        render_text(&buf[..len], cursor_idx, &mut scroll_line, &mut scroll_col, path, dirty);
+                    }
+                }
+                Key::Tab => {
+                    if len < EDIT_MAX - 1 {
+                        let mut i = len;
+                        while i > cursor_idx {
+                            buf[i] = buf[i - 1];
+                            i -= 1;
+                        }
+                        buf[cursor_idx] = b'\t';
+                        len += 1;
+                        cursor_idx += 1;
+                        dirty = true;
+                        render_text(&buf[..len], cursor_idx, &mut scroll_line, &mut scroll_col, path, dirty);
                     }
                 }
                 Key::Left => {
                     if cursor_idx > 0 {
                         cursor_idx -= 1;
-                        render_text(&buf[..len], cursor_idx, &mut scroll_line);
+                        render_text(&buf[..len], cursor_idx, &mut scroll_line, &mut scroll_col, path, dirty);
                     }
                 }
                 Key::Right => {
                     if cursor_idx < len {
                         cursor_idx += 1;
-                        render_text(&buf[..len], cursor_idx, &mut scroll_line);
+                        render_text(&buf[..len], cursor_idx, &mut scroll_line, &mut scroll_col, path, dirty);
                     }
                 }
                 Key::Up => {
                     cursor_idx = move_up(&buf[..len], cursor_idx);
-                    render_text(&buf[..len], cursor_idx, &mut scroll_line);
+                    render_text(&buf[..len], cursor_idx, &mut scroll_line, &mut scroll_col, path, dirty);
                 }
                 Key::Down => {
                     cursor_idx = move_down(&buf[..len], cursor_idx);
-                    render_text(&buf[..len], cursor_idx, &mut scroll_line);
+                    render_text(&buf[..len], cursor_idx, &mut scroll_line, &mut scroll_col, path, dirty);
                 }
                 Key::Home => {
                     cursor_idx = line_start(&buf[..len], cursor_idx);
-                    render_text(&buf[..len], cursor_idx, &mut scroll_line);
+                    render_text(&buf[..len], cursor_idx, &mut scroll_line, &mut scroll_col, path, dirty);
                 }
                 Key::End => {
                     cursor_idx = line_end(&buf[..len], cursor_idx);
-                    render_text(&buf[..len], cursor_idx, &mut scroll_line);
+                    render_text(&buf[..len], cursor_idx, &mut scroll_line, &mut scroll_col, path, dirty);
+                }
+                Key::PageUp => {
+                    for _ in 0..EDIT_ROWS {
+                        cursor_idx = move_up(&buf[..len], cursor_idx);
+                    }
+                    render_text(&buf[..len], cursor_idx, &mut scroll_line, &mut scroll_col, path, dirty);
+                }
+                Key::PageDown => {
+                    for _ in 0..EDIT_ROWS {
+                        cursor_idx = move_down(&buf[..len], cursor_idx);
+                    }
+                    render_text(&buf[..len], cursor_idx, &mut scroll_line, &mut scroll_col, path, dirty);
                 }
                 _ => {}
             }
         }
         core::hint::spin_loop();
     }
+}
+
+fn save_file(path: &str, content: &[u8]) -> bool {
+    let content_str = core::str::from_utf8(content).unwrap_or("");
+    let (parent, name) = vfs::resolve_path(path);
+    vfs::add_file(parent.as_str(), name.as_str(), content_str)
 }
 
 fn line_start(buf: &[u8], idx: usize) -> usize {
@@ -176,13 +240,21 @@ fn move_down(buf: &[u8], idx: usize) -> usize {
     next_start + col.min(next_len)
 }
 
-fn draw_chrome(path: &str) {
+fn draw_chrome(path: &str, dirty: bool) {
     // Editor-local header; the desktop itself is owned by the WM.
     for x in 0..term::COLS {
         term::put_at_colored(x, 0, b' ', term::LIGHT_GRAY, term::DARK_GRAY);
     }
     term::draw_text_at_colored(1, 0, "Editor: ", term::YELLOW, term::DARK_GRAY);
     term::draw_text_at_colored(9, 0, path, term::WHITE, term::DARK_GRAY);
+
+    if dirty {
+        let mark = " [+]";
+        let mark_x = 9 + path.len();
+        if term::COLS > mark_x + mark.len() {
+            term::draw_text_at_colored(mark_x, 0, mark, term::YELLOW, term::DARK_GRAY);
+        }
+    }
 
     let right = "TempleRust";
     if term::COLS > right.len() + 2 {
@@ -197,7 +269,7 @@ fn update_status(line: usize, col: usize) {
     for x in 0..term::COLS {
         term::put_at_colored(x, term::APP_STATUS_ROW, b' ', term::WHITE, term::DARK_GRAY);
     }
-    let hints = "<ESC>: Save & Exit   <CTRL-Q>: Abort   <CTRL-T>: Raw";
+    let hints = "<ESC>: Save & Exit   <CTRL-Q>: Abort   <CTRL-S>: Save   <CTRL-T>: Raw";
     term::draw_text_at_colored(1, term::APP_STATUS_ROW, hints, term::WHITE, term::DARK_GRAY);
 
     let mut pos_buf = [0u8; 32];
@@ -214,8 +286,9 @@ fn update_status(line: usize, col: usize) {
 
 fn copy_str(dst: &mut [u8], src: &str) -> usize {
     let b = src.as_bytes();
-    dst[..b.len()].copy_from_slice(b);
-    b.len()
+    let n = b.len().min(dst.len());
+    dst[..n].copy_from_slice(&b[..n]);
+    n
 }
 
 fn put_num(buf: &mut [u8], mut v: u64) -> usize {
@@ -231,11 +304,19 @@ fn put_num(buf: &mut [u8], mut v: u64) -> usize {
         v /= 10;
     }
     let s = &tmp[i..];
-    buf[..s.len()].copy_from_slice(s);
-    s.len()
+    let n = s.len().min(buf.len());
+    buf[..n].copy_from_slice(s);
+    n
 }
 
-fn render_text(buf: &[u8], cursor_idx: usize, scroll_line: &mut usize) {
+fn render_text(
+    buf: &[u8],
+    cursor_idx: usize,
+    scroll_line: &mut usize,
+    scroll_col: &mut usize,
+    path: &str,
+    dirty: bool,
+) {
     // Compute current line and col of cursor
     let mut cur_line = 0usize;
     let mut cur_col = 0usize;
@@ -260,12 +341,22 @@ fn render_text(buf: &[u8], cursor_idx: usize, scroll_line: &mut usize) {
         cur_col = buf.len() - line_starts[cur_line];
     }
 
-    // Adjust scroll
+    // Adjust vertical scroll to follow cursor
     if cur_line < *scroll_line {
         *scroll_line = cur_line;
     } else if cur_line >= *scroll_line + EDIT_ROWS {
         *scroll_line = cur_line - EDIT_ROWS + 1;
     }
+
+    // Adjust horizontal scroll to follow cursor
+    if cur_col < *scroll_col {
+        *scroll_col = cur_col;
+    } else if cur_col >= scroll_col.saturating_add(term::COLS) {
+        *scroll_col = cur_col.saturating_sub(term::COLS - 1);
+    }
+
+    // Always refresh chrome so the [+] marker stays current
+    draw_chrome(path, dirty);
 
     // Render screen
     let bg = term::theme_bg();
@@ -286,11 +377,13 @@ fn render_text(buf: &[u8], cursor_idx: usize, scroll_line: &mut usize) {
                 buf.len()
             };
             let line_bytes = &buf[start..end];
-            for (col, &b) in line_bytes.iter().enumerate().take(term::COLS) {
+            let visible_start = *scroll_col;
+            for (abs_col, &b) in line_bytes.iter().enumerate().skip(visible_start).take(term::COLS) {
+                let x = abs_col - visible_start;
                 if (32..=126).contains(&b) {
-                    term::put_at_colored(col, scr_y, b, fg, bg);
+                    term::put_at_colored(x, scr_y, b, fg, bg);
                 } else if b == b'\t' {
-                    term::put_at_colored(col, scr_y, b' ', fg, bg);
+                    term::put_at_colored(x, scr_y, b' ', fg, bg);
                 }
             }
         }
@@ -299,7 +392,7 @@ fn render_text(buf: &[u8], cursor_idx: usize, scroll_line: &mut usize) {
     // Highlight cursor
     if cur_line >= *scroll_line && cur_line < *scroll_line + EDIT_ROWS {
         let scr_y = EDIT_TOP + (cur_line - *scroll_line);
-        let scr_x = cur_col.min(term::COLS - 1);
+        let scr_x = cur_col.saturating_sub(*scroll_col).min(term::COLS - 1);
         let ch = if cursor_idx < buf.len() && buf[cursor_idx] != b'\n' {
             buf[cursor_idx]
         } else {
