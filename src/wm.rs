@@ -32,8 +32,8 @@ impl Kind {
 #[derive(Clone, Copy)]
 pub struct Win {
     kind: Kind,
-    x: isize, // pixel position (was cell position; sub-cell dragging)
-    y: isize, // pixel position (was cell position; sub-cell dragging)
+    x: isize, // pixel position
+    y: isize, // pixel position
     w: usize,
     h: usize, // client area in cells (title bar is one extra row above)
     /// marks the buffer as needing a blit (app content changed)
@@ -290,6 +290,74 @@ fn handle_panel_click(col: usize) -> bool {
     }
 }
 
+/// Draw a window's cell buffer directly to the framebuffer at a pixel
+/// position — same approach the mouse cursor uses (fb::fill_rect at raw
+/// pixels), so windows move freely instead of snapping to the cell grid.
+fn draw_window_to_fb(x_px: isize, y_px: isize, buf: *const Cell, w: usize, h: usize) {
+    let cw = crate::fb::cell_w().max(1) as isize;
+    let ch = crate::fb::cell_h().max(1) as isize;
+    let fw = term::COLS as isize * cw;
+    let fh = term::ROWS as isize * ch;
+    for row in 0..h {
+        for col in 0..w {
+            let cell = unsafe { *buf.add(row * w + col) };
+            let px = x_px + col as isize * cw;
+            let py = y_px + row as isize * ch;
+            if px < 0 || px >= fw || py < 0 || py >= fh {
+                continue;
+            }
+            let px = px as usize;
+            let py = py as usize;
+            crate::fb::fill_rect(px, py, cw as usize, ch as usize, cell.bg);
+            if cell.ch != b' ' {
+                crate::fb::draw_glyph_at_px(px, py, cell.ch, cell.fg);
+            }
+        }
+    }
+}
+
+/// Draw a window title bar directly to the framebuffer at a pixel position.
+fn draw_title_to_fb(kind: Kind, x_px: isize, y_px: isize, w: usize, focused: bool) {
+    let cw = crate::fb::cell_w().max(1) as isize;
+    let ch = crate::fb::cell_h().max(1) as isize;
+    let fw = term::COLS as isize * cw;
+    let (fg, bg) = if focused {
+        (term::WHITE, term::DARK_GRAY)
+    } else {
+        (term::LIGHT_GRAY, term::BLACK)
+    };
+    // Fill title bar background
+    for i in 0..w as isize {
+        let px = x_px + i * cw;
+        if px >= 0 && px < fw {
+            crate::fb::fill_rect(px as usize, y_px as usize, cw as usize, ch as usize, bg);
+        }
+    }
+    // Title text
+    let t = kind.title();
+    for (i, b) in t.bytes().enumerate() {
+        let px = x_px + (2 + i) as isize * cw;
+        if px >= 0 && px < fw.saturating_sub(4 * cw) {
+            crate::fb::draw_glyph_at_px(
+                px as usize,
+                y_px as usize,
+                b,
+                if focused { term::YELLOW } else { fg },
+            );
+        }
+    }
+    // Close button [X]
+    let bx = x_px + (w as isize - 3) * cw;
+    if bx >= 0 && bx < fw {
+        for (offset, ch) in [b'[', b'X', b']'].iter().enumerate() {
+            let gx = bx + offset as isize * cw;
+            if gx >= 0 && gx < fw {
+                crate::fb::draw_glyph_at_px(gx as usize, y_px as usize, *ch, term::LIGHT_RED);
+            }
+        }
+    }
+}
+
 /// One compositor frame: input routing, app updates, compositing.
 pub fn frame() {
     unsafe {
@@ -318,7 +386,9 @@ pub fn frame() {
             if mev.wheel != 0 {
                 for i in (0..n).rev() {
                     let win = &*wins.add(i);
-                    if win.kind == Kind::Terminal && mcol >= win.x && mcol < win.x + win.w as isize && mrow > win.y && mrow <= win.y + win.h as isize {
+                    let wx = win.x / cw;
+                    let wy = win.y / ch;
+                    if win.kind == Kind::Terminal && mcol >= wx && mcol < wx + win.w as isize && mrow > wy && mrow <= wy + win.h as isize {
                         crate::terminal::scroll_wheel(mev.wheel);
                         (*wins.add(i)).changed = true;
                         break;
@@ -333,7 +403,6 @@ pub fn frame() {
                     let mut window_hit = false;
                     for i in (0..n).rev() {
                         let w = &*wins.add(i);
-                        // window position in cells for hit-testing
                         let wx = w.x / cw;
                         let wy = w.y / ch;
                         let ww = w.w as isize;
@@ -397,13 +466,15 @@ pub fn frame() {
                 let wp = &*wins.add(i);
                 (wp.kind, wp.x, wp.y, wp.w, wp.h)
             };
+            let wx_cell = wx / cw;
+            let wy_cell = wy / ch;
             let is_focus = n > 0 && i == focused && !drag;
             let a = api(kind);
             let click = if is_focus && pressed {
                 mev.map(|m| {
                     (
-                        (m.x as isize / cw - wx) as isize,
-                        (m.y as isize / ch - wy - 1) as isize,
+                        (m.x as isize / cw - wx_cell) as isize,
+                        (m.y as isize / ch - wy_cell - 1) as isize,
                     )
                 })
                 .filter(|(c, r)| *c >= 0 && *r >= 0)
@@ -413,8 +484,6 @@ pub fn frame() {
                 None
             };
             term::begin_target((a.target)(), w, h);
-            // keep terminal cursor state coherent across frames via its own state;
-            // other apps repaint fully
             let keep = (a.frame)(is_focus, if is_focus { key } else { None }, click);
             term::end_target();
             if !keep {
@@ -431,58 +500,25 @@ pub fn frame() {
         term::restore_desktop();
         // refresh panel info on the restored desktop
         draw_panel();
-        let cw = crate::fb::cell_w().max(1) as isize;
-        let ch = crate::fb::cell_h().max(1) as isize;
+        // repaint draws desktop + panel to framebuffer
+        term::repaint();
+        // draw each window directly to the framebuffer at its pixel position
+        // (bottom to top, painter's algorithm — same as cell blitting)
         for i in 0..n {
             let (kind, x, y, w, h) = {
                 let wp = &*wins.add(i);
                 (wp.kind, wp.x, wp.y, wp.w, wp.h)
             };
-            let cx = x / cw;
-            let cy = y / ch;
-            term::blit_cells_to_screen((api(kind).buffer)(), w, h, cx, cy + 1);
+            draw_window_to_fb(x, y, (api(kind).buffer)(), w, h);
         }
-        // paint composed base once
-        term::repaint();
-        // title bars on top
+        // title bars on top, drawn directly to framebuffer at pixel position
         for i in 0..n {
             let (kind, x, y, w) = {
                 let wp = &*wins.add(i);
                 (wp.kind, wp.x, wp.y, wp.w)
             };
-            draw_title(kind, x, y, w, i == n.saturating_sub(1));
+            draw_title_to_fb(kind, x, y, w, i == n.saturating_sub(1));
         }
         mouse::draw_cursor();
-    }
-}
-
-fn draw_title(kind: Kind, x: isize, y: isize, w: usize, focused: bool) {
-    let cw = crate::fb::cell_w().max(1) as isize;
-    let ch = crate::fb::cell_h().max(1) as isize;
-    let cx = x / cw;
-    let cy = y / ch;
-    let (fg, bg) = if focused {
-        (term::WHITE, term::DARK_GRAY)
-    } else {
-        (term::LIGHT_GRAY, term::BLACK)
-    };
-    for i in 0..w as isize {
-        let px = cx + i;
-        if px >= 0 && (px as usize) < term::COLS {
-            term::put_at_colored(px as usize, cy as usize, b' ', fg, bg);
-        }
-    }
-    // left accent + title
-    let t = kind.title();
-    for (i, b) in t.bytes().enumerate() {
-        let px = cx + 2 + i as isize;
-        if px >= 0 && (px as usize) < term::COLS && px < cx + w as isize - 4 {
-            term::put_at_colored(px as usize, cy as usize, b, if focused { term::YELLOW } else { fg }, bg);
-        }
-    }
-    // close button
-    let bx = cx + w as isize - 3;
-    if bx >= 0 {
-        term::draw_text_at_colored(bx as usize, cy as usize, "[X]", term::LIGHT_RED, bg);
     }
 }

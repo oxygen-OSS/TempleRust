@@ -253,11 +253,24 @@ pub fn set_resolution(w: usize, h: usize) -> bool {
 
 /// Draw one glyph at cell (`col`, `row`), scaled to the cell size.
 pub fn draw_glyph(col: usize, row: usize, ch: u8, color: u8) {
-    let p = unsafe { &*m() };
-    if !p.linear {
+    if !unsafe { (*m()).linear } {
         vga::draw_glyph(col * 8, row * 16, ch, color);
         return;
     }
+    let p = unsafe { &*m() };
+    let cw = p.cell_w;
+    let chh = p.cell_h;
+    draw_glyph_at_px(col * cw, row * chh, ch, color);
+}
+
+/// Draw one glyph at a raw pixel position (`x_px`, `y_px`), centred within
+/// the enclosing cell so it lines up with cell-based rendering.
+pub fn draw_glyph_at_px(x_px: usize, y_px: usize, ch: u8, color: u8) {
+    if !unsafe { (*m()).linear } {
+        vga::draw_glyph(x_px / 8, y_px / 16, ch, color);
+        return;
+    }
+    let p = unsafe { &*m() };
     let rgb = PALETTE[(color & 0x0f) as usize];
     let g = font::glyph(ch);
     let cw = p.cell_w;
@@ -271,8 +284,8 @@ pub fn draw_glyph(col: usize, row: usize, ch: u8, color: u8) {
     } else {
         (chh / 2, chh)
     };
-    let x0 = col * cw + (cw - gw) / 2;
-    let y0 = row * chh + (chh - gh) / 2;
+    let x0 = x_px + (cw - gw) / 2;
+    let y0 = y_px + (chh - gh) / 2;
 
     let mut xs = [(0usize, 0usize); 8];
     for gx in 0..8 {
