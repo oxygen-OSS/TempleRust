@@ -32,8 +32,8 @@ impl Kind {
 #[derive(Clone, Copy)]
 pub struct Win {
     kind: Kind,
-    x: isize,
-    y: isize,
+    x: isize, // pixel position (was cell position; sub-cell dragging)
+    y: isize, // pixel position (was cell position; sub-cell dragging)
     w: usize,
     h: usize, // client area in cells (title bar is one extra row above)
     /// marks the buffer as needing a blit (app content changed)
@@ -132,15 +132,19 @@ pub fn open(kind: Kind) {
 }
 
 unsafe fn cascade(kind: Kind, n: usize, w: usize, h: usize) -> (isize, isize) {
+    let cw = crate::fb::cell_w().max(1) as isize;
+    let ch = crate::fb::cell_h().max(1) as isize;
     if kind == Kind::Terminal && n == 0 {
-        return (2, 2);
+        return (2 * cw, 2 * ch);
     }
-    let step = 3isize;
-    let x = 2 + (n % 5) as isize * step;
-    let y = 2 + (n % 5) as isize;
+    let step = 3isize * cw;
+    let x = 2 * cw + (n % 5) as isize * step;
+    let y = 2 * ch + (n % 5) as isize * ch;
+    let max_x = (term::COLS as isize * cw - w as isize * cw).max(0);
+    let max_y = (term::ROWS as isize * ch - h as isize * ch - ch).max(1 * ch);
     (
-        x.clamp(0, (term::COLS as isize - w as isize - 1).max(0)),
-        y.clamp(1, (term::ROWS as isize - h as isize - 2).max(1)),
+        x.clamp(0, max_x),
+        y.clamp(1 * ch, max_y),
     )
 }
 
@@ -329,7 +333,10 @@ pub fn frame() {
                     let mut window_hit = false;
                     for i in (0..n).rev() {
                         let w = &*wins.add(i);
-                        let (wx, wy, ww) = (w.x, w.y, w.w as isize);
+                        // window position in cells for hit-testing
+                        let wx = w.x / cw;
+                        let wy = w.y / ch;
+                        let ww = w.w as isize;
                         // title bar
                         if mrow == wy && mcol >= wx && mcol < wx + ww {
                             window_hit = true;
@@ -338,8 +345,9 @@ pub fn frame() {
                             } else {
                                 hit = i;
                                 drag = true;
-                                gdx = mcol - wx;
-                                gdy = 0;
+                                // pixel offset from window left/top edge to mouse
+                                gdx = mev.x as isize - w.x;
+                                gdy = mev.y as isize - w.y;
                                 core::ptr::addr_of_mut!(GRAB_DX).write(gdx);
                                 core::ptr::addr_of_mut!(GRAB_DY).write(gdy);
                                 core::ptr::addr_of_mut!(DRAG).write(true);
@@ -364,8 +372,10 @@ pub fn frame() {
                     if nn > 0 {
                         let i = nn - 1;
                         let w = &mut *wins.add(i);
-                        let nx = (mcol - gdx).clamp(0, (term::COLS as isize - w.w as isize).max(0));
-                        let ny = (mrow - gdy).clamp(1, (term::ROWS as isize - w.h as isize - 1).max(1));
+                        let max_x = (term::COLS as isize * cw - w.w as isize * cw).max(0);
+                        let max_y = (term::ROWS as isize * ch - w.h as isize * ch - ch).max(1 * ch);
+                        let nx = (mev.x as isize - gdx).clamp(0, max_x);
+                        let ny = (mev.y as isize - gdy).clamp(1 * ch, max_y);
                         if nx != w.x || ny != w.y {
                             w.x = nx;
                             w.y = ny;
@@ -421,12 +431,16 @@ pub fn frame() {
         term::restore_desktop();
         // refresh panel info on the restored desktop
         draw_panel();
+        let cw = crate::fb::cell_w().max(1) as isize;
+        let ch = crate::fb::cell_h().max(1) as isize;
         for i in 0..n {
             let (kind, x, y, w, h) = {
                 let wp = &*wins.add(i);
                 (wp.kind, wp.x, wp.y, wp.w, wp.h)
             };
-            term::blit_cells_to_screen((api(kind).buffer)(), w, h, x, y + 1);
+            let cx = x / cw;
+            let cy = y / ch;
+            term::blit_cells_to_screen((api(kind).buffer)(), w, h, cx, cy + 1);
         }
         // paint composed base once
         term::repaint();
@@ -443,28 +457,32 @@ pub fn frame() {
 }
 
 fn draw_title(kind: Kind, x: isize, y: isize, w: usize, focused: bool) {
+    let cw = crate::fb::cell_w().max(1) as isize;
+    let ch = crate::fb::cell_h().max(1) as isize;
+    let cx = x / cw;
+    let cy = y / ch;
     let (fg, bg) = if focused {
         (term::WHITE, term::DARK_GRAY)
     } else {
         (term::LIGHT_GRAY, term::BLACK)
     };
     for i in 0..w as isize {
-        let px = x + i;
+        let px = cx + i;
         if px >= 0 && (px as usize) < term::COLS {
-            term::put_at_colored(px as usize, y as usize, b' ', fg, bg);
+            term::put_at_colored(px as usize, cy as usize, b' ', fg, bg);
         }
     }
     // left accent + title
     let t = kind.title();
     for (i, b) in t.bytes().enumerate() {
-        let px = x + 2 + i as isize;
-        if px >= 0 && (px as usize) < term::COLS && px < x + w as isize - 4 {
-            term::put_at_colored(px as usize, y as usize, b, if focused { term::YELLOW } else { fg }, bg);
+        let px = cx + 2 + i as isize;
+        if px >= 0 && (px as usize) < term::COLS && px < cx + w as isize - 4 {
+            term::put_at_colored(px as usize, cy as usize, b, if focused { term::YELLOW } else { fg }, bg);
         }
     }
     // close button
-    let bx = x + w as isize - 3;
+    let bx = cx + w as isize - 3;
     if bx >= 0 {
-        term::draw_text_at_colored(bx as usize, y as usize, "[X]", term::LIGHT_RED, bg);
+        term::draw_text_at_colored(bx as usize, cy as usize, "[X]", term::LIGHT_RED, bg);
     }
 }
