@@ -88,24 +88,45 @@ pub fn now() -> u64 {
 /// Park the CPU until the next interrupt (keyboard IRQ1 wakes it), then
 /// re-check the key ring. Fullscreen demos wait on this; spinning here
 /// would burn 100% of the CPU for an unbounded stretch of wall time.
+///
+/// The ring check and the HLT must be atomic with respect to IRQ
+/// delivery: a key landing between poll() and a bare hlt would sit in
+/// the queue while the CPU sleeps until the *next* keypress. Same
+/// cli/check/sti/hlt pattern as int::pit_wait — STI defers maskable
+/// delivery until after the HLT starts, so no IRQ can sneak into the gap.
 fn wait_key() {
     while keyboard::poll().is_none() {
         unsafe {
-            core::arch::asm!("hlt", options(nomem, nostack));
+            core::arch::asm!("cli", options(nostack));
+            if crate::int::kb_pending() {
+                // a key landed after poll() came up empty; re-poll now
+                core::arch::asm!("sti", options(nostack));
+            } else {
+                core::arch::asm!("sti", "hlt", options(nostack));
+            }
         }
     }
 }
 
-/// Sleep ~`ms` without burning CPU: chunked one-shot IRQ0 sleeps via
+/// Sleep ~`ms` without burning CPU: one-shot IRQ0 sleeps via
 /// `int::pit_wait` (a single PIT shot can only cover ~55 ms), waking early
-/// if a key arrives.
+/// if a key arrives. Each chunk is sized from the time actually left —
+/// same math as term::wait_early_released — so the total tracks `ms`
+/// instead of rounding up to whole fixed chunks.
 fn sleep_ms(ms: u64) {
+    let tsc_pm = tsc_per_ms().max(1);
     let start = now();
-    let target = tsc_per_ms().saturating_mul(ms);
-    while now().wrapping_sub(start) < target {
-        if !crate::int::pit_wait(50) {
-            break; // a key is already pending; don't sleep past it
+    let target = tsc_pm.saturating_mul(ms);
+    let mut remaining = target;
+    while remaining > 0 {
+        // remaining TSC ticks -> PIT ticks; slices capped at 65535
+        let pit_ticks = (remaining * crate::int::PIT_HZ / (tsc_pm * 1000)).min(65535) as u16;
+        if pit_ticks > 2 {
+            if !crate::int::pit_wait(pit_ticks) {
+                break; // a key is already pending; don't sleep past it
+            }
         }
+        remaining = target.saturating_sub(now().wrapping_sub(start));
     }
 }
 
