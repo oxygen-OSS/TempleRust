@@ -3,7 +3,6 @@
 //! A dual-pane file browser with mouse support, directory navigation, and
 //! inline file viewing and editing — a movable WM window.
 
-use crate::editor;
 use crate::keyboard::{self, Key};
 use crate::term::{self, Cell};
 use crate::vfs;
@@ -120,8 +119,7 @@ pub fn win_frame(
                         } else if let Some(name) =
                             get_file_name_at(DIRS[(*sp).dir_idx], (*sp).file_idx)
                         {
-                            open_fullscreen_modal();
-                            editor::run_editor(name);
+                            crate::terminal::open_editor(name);
                             restore_after_modal(sp);
                             changed = true;
                         }
@@ -138,8 +136,7 @@ pub fn win_frame(
                     Key::Char(b'e') | Key::Char(b'E') => {
                         if let Some(name) = get_file_name_at(DIRS[(*sp).dir_idx], (*sp).file_idx)
                         {
-                            open_fullscreen_modal();
-                            editor::run_editor(name);
+                            crate::terminal::open_editor(name);
                             restore_after_modal(sp);
                             changed = true;
                         }

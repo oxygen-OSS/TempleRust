@@ -5,8 +5,8 @@ use crate::shell;
 use crate::term::{self, Cell};
 use crate::vfs;
 
-const W: usize = 76;
-const H: usize = 22;
+pub const W: usize = 76;
+pub const H: usize = 22;
 const HISTORY: usize = 128;
 
 static mut BUF: [Cell; W * H] = [Cell {
@@ -34,12 +34,27 @@ pub fn capture_scrolled_line(ptr: *mut Cell) {
 
 pub fn win_target_buffer() -> *mut Cell { core::ptr::addr_of_mut!(BUF) as *mut Cell }
 
+/// Open (or focus) the Terminal window and launch Ted inside it.
+pub fn open_editor(path: &str) {
+    crate::wm::open(crate::wm::Kind::Terminal);
+    unsafe {
+        core::ptr::addr_of_mut!(VIEW_OFFSET).write(0);
+    }
+    term::begin_target(win_target_buffer(), W, H);
+    crate::editor::open(path);
+    term::end_target();
+}
+
 pub fn scroll_wheel(delta: i8) {
     unsafe {
         let off = *core::ptr::addr_of!(VIEW_OFFSET);
         let len = *core::ptr::addr_of!(HIST_LEN);
-        let next = if delta > 0 { off.saturating_add((delta as usize) * 3).min(len) }
-                   else { off.saturating_sub((delta.unsigned_abs() as usize) * 3) };
+        // PS/2 IntelliMouse: Z > 0 scrolls up into history, Z < 0 scrolls down.
+        let next = if delta > 0 {
+            off.saturating_add((delta as usize) * 3).min(len)
+        } else {
+            off.saturating_sub((delta.unsigned_abs() as usize) * 3)
+        };
         core::ptr::addr_of_mut!(VIEW_OFFSET).write(next);
         refresh_view();
     }
@@ -122,6 +137,7 @@ fn prompt() {
 }
 
 pub fn win_open() {
+    crate::editor::close();
     fill_bg();
     unsafe {
         core::ptr::addr_of_mut!(HIST_HEAD).write(0);
@@ -159,7 +175,7 @@ fn is_fullscreen_cmd(line: &[u8]) -> bool {
         a.len() == b.len() && a.iter().zip(b).all(|(x,y)| x.to_ascii_lowercase()==y.to_ascii_lowercase())
     }
     eq(cmd, b"snake") || eq(cmd, b"life") || eq(cmd, b"lines") || eq(cmd, b"graphics")
-        || eq(cmd, b"bench") || eq(cmd, b"ed") || eq(cmd, b"edit")
+        || eq(cmd, b"bench")
 }
 
 fn run_fullscreen(st: &mut State, cmd: &[u8]) {
@@ -206,6 +222,30 @@ pub fn win_frame(focused: bool, key: Option<Key>, _click: Option<(usize, usize)>
         }
         let mut changed = false;
 
+        // If Ted is running inside the terminal, route keystrokes to it.
+        if crate::editor::is_active() {
+            if focused {
+                if let Some(k) = key {
+                    core::ptr::addr_of_mut!(VIEW_OFFSET).write(0);
+                    let still_active = crate::editor::handle_key(k);
+                    if !still_active {
+                        st.len = 0;
+                        shell::set_hist_view(-1);
+                        term::set_tgt_colors(term::LIGHT_GRAY, term::BLACK);
+                        prompt();
+                        let (cx, cy) = term::tgt_cursor();
+                        st.cx = cx;
+                        st.cy = cy;
+                        st.on = true;
+                        st.last_blink = shell::now();
+                    }
+                    changed = true;
+                }
+            }
+            let _ = changed;
+            return true; // keep window open while Ted is active
+        }
+
         // restore cursor context for this buffer
         term::set_tgt_cursor(st.cx, st.cy);
         term::set_tgt_colors(term::LIGHT_GRAY, term::BLACK);
@@ -215,6 +255,7 @@ pub fn win_frame(focused: bool, key: Option<Key>, _click: Option<(usize, usize)>
                 match key {
                     Key::Char(c) => {
                         if st.len < shell::MAX_LINE - 1 {
+                            core::ptr::addr_of_mut!(VIEW_OFFSET).write(0);
                             st.input[st.len] = c;
                             st.len += 1;
                             redraw_input(st);
@@ -224,6 +265,7 @@ pub fn win_frame(focused: bool, key: Option<Key>, _click: Option<(usize, usize)>
                     }
                     Key::Backspace => {
                         if st.len > 0 {
+                            core::ptr::addr_of_mut!(VIEW_OFFSET).write(0);
                             st.len -= 1;
                             redraw_input(st);
                             term::set_tgt_cursor(st.cx + st.len, st.cy);
@@ -231,6 +273,7 @@ pub fn win_frame(focused: bool, key: Option<Key>, _click: Option<(usize, usize)>
                         }
                     }
                     Key::Enter => {
+                        core::ptr::addr_of_mut!(VIEW_OFFSET).write(0);
                         // erase visible cursor
                         term::put_at_colored(
                             st.cx + st.len,
@@ -254,6 +297,13 @@ pub fn win_frame(focused: bool, key: Option<Key>, _click: Option<(usize, usize)>
                         } else {
                             st.len = 0;
                             shell::execute(&cmd[..n]);
+                            if crate::editor::is_active() {
+                                // Ted now owns the terminal buffer until exit.
+                                core::ptr::addr_of_mut!(VIEW_OFFSET).write(0);
+                                st.on = true;
+                                st.last_blink = shell::now();
+                                return true;
+                            }
                             // after execute (may have run nested WM loops), repaint prompt
                             term::set_tgt_colors(term::LIGHT_GRAY, term::BLACK);
                             prompt();
@@ -313,6 +363,7 @@ pub fn win_frame(focused: bool, key: Option<Key>, _click: Option<(usize, usize)>
                         }
                     }
                     Key::Ctrl(b'l') => {
+                        core::ptr::addr_of_mut!(VIEW_OFFSET).write(0);
                         fill_bg();
                         term::set_tgt_cursor(0, 0);
                         prompt();
@@ -324,6 +375,7 @@ pub fn win_frame(focused: bool, key: Option<Key>, _click: Option<(usize, usize)>
                         changed = true;
                     }
                     Key::Ctrl(b'c') => {
+                        core::ptr::addr_of_mut!(VIEW_OFFSET).write(0);
                         term::set_tgt_cursor(st.cx + st.len, st.cy);
                         term::print_str("^C\n");
                         st.len = 0;

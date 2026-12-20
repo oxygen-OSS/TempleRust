@@ -316,11 +316,72 @@ fn draw_window_to_fb(x_px: isize, y_px: isize, buf: *const Cell, w: usize, h: us
     }
 }
 
+/// Fill desktop pixels below the panel bar that are not covered by any open
+/// window. This avoids erasing active windows to white on the visible
+/// framebuffer every frame (which caused windows to flash/disappear), while
+/// still cleanly erasing trails left behind when a window moves or closes.
+unsafe fn fill_uncovered_desktop(wins: *const Win, n: usize) {
+    let cw = crate::fb::cell_w().max(1) as isize;
+    let ch = crate::fb::cell_h().max(1) as isize;
+    let fw = (term::COLS as isize * cw) as usize;
+    let fh = (term::ROWS as isize * ch) as usize;
+    let start_y = ch.max(0) as usize;
+
+    let mut spans = [(0usize, 0usize); MAX_WINDOWS];
+    for py in start_y..fh {
+        let py_i = py as isize;
+        let mut count = 0usize;
+        for i in 0..n {
+            let w = &*wins.add(i);
+            let top = w.y;
+            let bot = w.y + (w.h as isize + 1) * ch;
+            if py_i >= top && py_i < bot {
+                let x0 = w.x.clamp(0, fw as isize) as usize;
+                let x1 = (w.x + w.w as isize * cw).clamp(0, fw as isize) as usize;
+                if x0 < x1 {
+                    spans[count] = (x0, x1);
+                    count += 1;
+                }
+            }
+        }
+        if count == 0 {
+            crate::fb::fill_rect(0, py, fw, 1, term::WHITE);
+            continue;
+        }
+        // Insertion sort by start X (n <= MAX_WINDOWS = 6).
+        for i in 1..count {
+            let key = spans[i];
+            let mut j = i;
+            while j > 0 && spans[j - 1].0 > key.0 {
+                spans[j] = spans[j - 1];
+                j -= 1;
+            }
+            spans[j] = key;
+        }
+        let mut cur = 0usize;
+        for &(x0, x1) in &spans[..count] {
+            if x0 > cur {
+                crate::fb::fill_rect(cur, py, x0 - cur, 1, term::WHITE);
+            }
+            if x1 > cur {
+                cur = x1;
+            }
+        }
+        if cur < fw {
+            crate::fb::fill_rect(cur, py, fw - cur, 1, term::WHITE);
+        }
+    }
+}
+
 /// Draw a window title bar directly to the framebuffer at a pixel position.
 fn draw_title_to_fb(kind: Kind, x_px: isize, y_px: isize, w: usize, focused: bool) {
     let cw = crate::fb::cell_w().max(1) as isize;
     let ch = crate::fb::cell_h().max(1) as isize;
     let fw = term::COLS as isize * cw;
+    let fh = term::ROWS as isize * ch;
+    if y_px < 0 || y_px >= fh {
+        return;
+    }
     let (fg, bg) = if focused {
         (term::WHITE, term::DARK_GRAY)
     } else {
@@ -381,14 +442,23 @@ pub fn frame() {
         core::ptr::addr_of_mut!(PREV_LEFT).write(left_now);
 
         if let Some(mev) = mev {
-            let mcol = mev.x as isize / cw;
-            let mrow = mev.y as isize / ch;
+            let mx = mev.x as isize;
+            let my = mev.y as isize;
+            let mcol = mx / cw;
+            let mrow = my / ch;
             if mev.wheel != 0 {
                 for i in (0..n).rev() {
                     let win = &*wins.add(i);
-                    let wx = win.x / cw;
-                    let wy = win.y / ch;
-                    if win.kind == Kind::Terminal && mcol >= wx && mcol < wx + win.w as isize && mrow > wy && mrow <= wy + win.h as isize {
+                    let wx = win.x;
+                    let wy = win.y;
+                    let ww_px = win.w as isize * cw;
+                    let wh_px = win.h as isize * ch;
+                    if win.kind == Kind::Terminal
+                        && mx >= wx
+                        && mx < wx + ww_px
+                        && my >= wy + ch
+                        && my < wy + ch + wh_px
+                    {
                         crate::terminal::scroll_wheel(mev.wheel);
                         (*wins.add(i)).changed = true;
                         break;
@@ -398,33 +468,34 @@ pub fn frame() {
 
             if left_now {
                 if !drag && pressed {
-                    // hit-test windows topmost first
+                    // hit-test windows topmost first (in pixels, matching rendering)
                     let mut hit: usize = usize::MAX;
                     let mut window_hit = false;
                     for i in (0..n).rev() {
                         let w = &*wins.add(i);
-                        let wx = w.x / cw;
-                        let wy = w.y / ch;
-                        let ww = w.w as isize;
+                        let wx = w.x;
+                        let wy = w.y;
+                        let ww_px = w.w as isize * cw;
+                        let wh_px = w.h as isize * ch;
                         // title bar
-                        if mrow == wy && mcol >= wx && mcol < wx + ww {
+                        if my >= wy && my < wy + ch && mx >= wx && mx < wx + ww_px {
                             window_hit = true;
-                            if mcol >= wx + ww - 3 {
+                            if mx >= wx + (w.w as isize - 3) * cw {
                                 close(i);
                             } else {
                                 hit = i;
                                 drag = true;
                                 // pixel offset from window left/top edge to mouse
-                                gdx = mev.x as isize - w.x;
-                                gdy = mev.y as isize - w.y;
+                                gdx = mx - w.x;
+                                gdy = my - w.y;
                                 core::ptr::addr_of_mut!(GRAB_DX).write(gdx);
                                 core::ptr::addr_of_mut!(GRAB_DY).write(gdy);
                                 core::ptr::addr_of_mut!(DRAG).write(true);
                             }
                             break;
                         }
-                        // client area
-                        if mrow > wy && mrow <= wy + w.h as isize && mcol >= wx && mcol < wx + ww {
+                        // client area (below the title bar)
+                        if my >= wy + ch && my < wy + ch + wh_px && mx >= wx && mx < wx + ww_px {
                             window_hit = true;
                             hit = i;
                             break;
@@ -443,8 +514,8 @@ pub fn frame() {
                         let w = &mut *wins.add(i);
                         let max_x = (term::COLS as isize * cw - w.w as isize * cw).max(0);
                         let max_y = (term::ROWS as isize * ch - w.h as isize * ch - ch).max(1 * ch);
-                        let nx = (mev.x as isize - gdx).clamp(0, max_x);
-                        let ny = (mev.y as isize - gdy).clamp(1 * ch, max_y);
+                        let nx = (mx - gdx).clamp(0, max_x);
+                        let ny = (my - gdy).clamp(1 * ch, max_y);
                         if nx != w.x || ny != w.y {
                             w.x = nx;
                             w.y = ny;
@@ -466,19 +537,17 @@ pub fn frame() {
                 let wp = &*wins.add(i);
                 (wp.kind, wp.x, wp.y, wp.w, wp.h)
             };
-            let wx_cell = wx / cw;
-            let wy_cell = wy / ch;
             let is_focus = n > 0 && i == focused && !drag;
             let a = api(kind);
             let click = if is_focus && pressed {
                 mev.map(|m| {
                     (
-                        (m.x as isize / cw - wx_cell) as isize,
-                        (m.y as isize / ch - wy_cell - 1) as isize,
+                        m.x as isize - wx,
+                        m.y as isize - (wy + ch),
                     )
                 })
-                .filter(|(c, r)| *c >= 0 && *r >= 0)
-                .map(|(c, r)| (c as usize, r as usize))
+                .filter(|(dx, dy)| *dx >= 0 && *dy >= 0)
+                .map(|(dx, dy)| ((dx / cw) as usize, (dy / ch) as usize))
                 .filter(|(c, r)| *c < w && *r < h)
             } else {
                 None
@@ -497,21 +566,20 @@ pub fn frame() {
 
         // --- composite ----------------------------------------------------
         n = *core::ptr::addr_of!(N);
-        // Draw desktop + panel directly to framebuffer in one pass.
-        // No repaint() here — that would draw desktop-only first, then windows
-        // pop in on top, causing flicker. draw_desktop_base() fills the screen,
-        // draw_panel() adds the top bar; windows are layered on top below.
-        draw_desktop_base();
-        // draw each window directly to the framebuffer at its pixel position
-        // (bottom to top, painter's algorithm — same as cell blitting)
+        // Update panel bar and fill only desktop pixels not covered by any
+        // window so windows are never wiped to white before being redrawn.
+        draw_panel();
+        fill_uncovered_desktop(wins, n);
+        // Draw each window client area below its one-cell title bar (bottom
+        // to top, painter's algorithm).
         for i in 0..n {
             let (kind, x, y, w, h) = {
                 let wp = &*wins.add(i);
                 (wp.kind, wp.x, wp.y, wp.w, wp.h)
             };
-            draw_window_to_fb(x, y, (api(kind).buffer)(), w, h);
+            draw_window_to_fb(x, y + ch, (api(kind).buffer)(), w, h);
         }
-        // title bars on top, drawn directly to framebuffer at pixel position
+        // Title bars sit at y..y+ch, directly above each client area.
         for i in 0..n {
             let (kind, x, y, w) = {
                 let wp = &*wins.add(i);

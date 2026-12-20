@@ -268,14 +268,6 @@ pub fn snapshot_desktop() {
     }
 }
 
-/// Restore screen cells from the desktop snapshot (no draw).
-#[allow(dead_code)]
-pub fn restore_desktop() {
-    unsafe {
-        (*s()).cells = *core::ptr::addr_of!(DESK);
-    }
-}
-
 static SCREEN: SyncCell<Screen> = SyncCell(UnsafeCell::new(Screen {
     cells: [[EMPTY_CELL; COLS]; ROWS],
     x: 0,
@@ -422,27 +414,6 @@ pub fn repaint() {
         for y in 0..ROWS {
             for x in 0..COLS {
                 draw_cell(x, y);
-            }
-        }
-    }
-}
-
-/// Blit window buffer into screen cells without drawing to framebuffer.
-#[allow(dead_code)]
-pub fn blit_cells_to_screen(buf: *const Cell, w: usize, h: usize, dx: isize, dy: isize) {
-    unsafe {
-        let p = s();
-        for by in 0..h {
-            let sy = dy + by as isize;
-            if sy < 0 || sy >= ROWS as isize {
-                continue;
-            }
-            for bx in 0..w {
-                let sx = dx + bx as isize;
-                if sx < 0 || sx >= COLS as isize {
-                    continue;
-                }
-                (*p).cells[sy as usize][sx as usize] = *buf.add(by * w + bx);
             }
         }
     }

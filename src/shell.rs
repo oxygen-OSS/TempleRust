@@ -591,7 +591,7 @@ fn cmd_ed(arg: &str) {
         term::set_fg(term::theme_fg());
         return;
     }
-    editor::run_editor(arg);
+    editor::open(arg);
 }
 
 fn cmd_del(arg: &str) {

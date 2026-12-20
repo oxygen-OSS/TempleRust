@@ -1,197 +1,253 @@
-//! Interactive DolDoc full-screen text editor ("Ted").
+//! Non-blocking DolDoc text editor ("Ted") running inside the Terminal window.
 //!
 //! Controls:
-//!   Arrow keys: navigate
-//!   Typing: insert characters
-//!   Enter: insert newline
-//!   Backspace: delete character before cursor
-//!   Delete: delete character at cursor
-//!   Tab: insert tab character
-//!   PageUp/PageDown: scroll a full page
+//!   Arrow keys / Home / End / PageUp / PageDown: navigate
+//!   Typing / Enter / Tab: insert text
+//!   Backspace / Delete: delete characters
 //!   <ESC>: save changes to VFS and exit
 //!   <CTRL-Q>: exit without saving
 //!   <CTRL-S>: save and keep editing
 //!   <CTRL-T>: toggle raw DolDoc display
 
-use crate::keyboard::{self, Key};
+use crate::keyboard::Key;
 use crate::term;
 use crate::vfs;
 
 const EDIT_MAX: usize = 2048;
+const MAX_PATH: usize = 128;
+
+// Terminal window client dimensions (76x22).
+const TERM_W: usize = crate::terminal::W;
+const TERM_H: usize = crate::terminal::H;
 const EDIT_TOP: usize = 1;
-const EDIT_BOTTOM: usize = 28;
-const EDIT_ROWS: usize = EDIT_BOTTOM - EDIT_TOP + 1; // 28 rows
+const EDIT_ROWS: usize = TERM_H - 2; // row 0 = header, row TERM_H - 1 = status
+const STATUS_ROW: usize = TERM_H - 1;
 
-pub fn run_editor(path: &str) {
-    let mut buf = [0u8; EDIT_MAX];
-    let mut len = 0;
+struct EditorState {
+    active: bool,
+    path: [u8; MAX_PATH],
+    path_len: usize,
+    buf: [u8; EDIT_MAX],
+    len: usize,
+    cursor_idx: usize,
+    scroll_line: usize,
+    scroll_col: usize,
+    dirty: bool,
+    status_msg: [u8; 24],
+    status_len: usize,
+    status_fg: u8,
+}
 
-    // Load existing content if file exists
-    if let Some(content) = vfs::read_file(path) {
-        let bytes = content.as_bytes();
-        len = bytes.len().min(EDIT_MAX);
-        buf[..len].copy_from_slice(&bytes[..len]);
+static mut ED: EditorState = EditorState {
+    active: false,
+    path: [0; MAX_PATH],
+    path_len: 0,
+    buf: [0; EDIT_MAX],
+    len: 0,
+    cursor_idx: 0,
+    scroll_line: 0,
+    scroll_col: 0,
+    dirty: false,
+    status_msg: [0; 24],
+    status_len: 0,
+    status_fg: term::YELLOW,
+};
+
+pub fn is_active() -> bool {
+    unsafe { (*core::ptr::addr_of!(ED)).active }
+}
+
+pub fn close() {
+    unsafe {
+        (*core::ptr::addr_of_mut!(ED)).active = false;
     }
+}
 
-    let mut cursor_idx: usize = len;
-    let mut scroll_line: usize = 0;
-    let mut scroll_col: usize = 0;
-    let mut dirty: bool = false;
+/// Activate Ted inside the currently targeted Terminal buffer.
+/// Caller must have `term::begin_target(terminal_buf, W, H)` active.
+pub fn open(path: &str) {
+    unsafe {
+        let ed = &mut *core::ptr::addr_of_mut!(ED);
+        ed.active = true;
+        ed.path = [0; MAX_PATH];
+        let pb = path.as_bytes();
+        ed.path_len = pb.len().min(MAX_PATH);
+        ed.path[..ed.path_len].copy_from_slice(&pb[..ed.path_len]);
 
-    term::clear();
-    draw_chrome(path, dirty);
-    render_text(&buf[..len], cursor_idx, &mut scroll_line, &mut scroll_col, path, dirty);
+        ed.buf = [0; EDIT_MAX];
+        ed.len = 0;
+        if let Some(content) = vfs::read_file(path) {
+            let bytes = content.as_bytes();
+            ed.len = bytes.len().min(EDIT_MAX);
+            ed.buf[..ed.len].copy_from_slice(&bytes[..ed.len]);
+        }
 
-    loop {
-        if let Some(key) = keyboard::poll() {
-            match key {
-                Key::Esc => {
-                    // Save and exit
-                    let _ = save_file(path, &buf[..len]);
-                    term::clear();
-                    term::set_fg(term::GREEN);
+        ed.cursor_idx = ed.len;
+        ed.scroll_line = 0;
+        ed.scroll_col = 0;
+        ed.dirty = false;
+        ed.status_len = 0;
+        ed.status_fg = term::YELLOW;
+
+        render(ed);
+    }
+}
+
+/// Process one keystroke while Ted is active in the Terminal buffer.
+/// Returns `true` if Ted is still active, or `false` if it exited (after
+/// printing its save/cancel message into the Terminal buffer).
+pub fn handle_key(key: Key) -> bool {
+    unsafe {
+        let ed = &mut *core::ptr::addr_of_mut!(ED);
+        if !ed.active {
+            return false;
+        }
+
+        // Clear transient status notice on the next keypress.
+        ed.status_len = 0;
+
+        match key {
+            Key::Esc => {
+                let path = path_str(ed);
+                let ok = save_file(path, &ed.buf[..ed.len]);
+                term::clear();
+                term::set_tgt_cursor(0, 0);
+                if ok {
+                    term::set_tgt_colors(term::GREEN, term::BLACK);
                     term::print_str("Saved \"");
                     term::print_str(path);
                     term::print_str("\"\n");
-                    term::set_fg(term::theme_fg());
-                    return;
+                } else {
+                    term::set_tgt_colors(term::LIGHT_RED, term::BLACK);
+                    term::print_str("Save failed: \"");
+                    term::print_str(path);
+                    term::print_str("\"\n");
                 }
-                Key::Ctrl(b'q') => {
-                    // Abort without saving
-                    term::clear();
-                    term::set_fg(term::YELLOW);
-                    term::print_str("Edit cancelled.\n");
-                    term::set_fg(term::theme_fg());
-                    return;
-                }
-                Key::Ctrl(b's') => {
-                    // Save and keep editing
-                    if save_file(path, &buf[..len]) {
-                        dirty = false;
-                        term::set_fg(term::GREEN);
-                        term::print_str("\nSaved.\n");
-                        term::set_fg(term::theme_fg());
-                    } else {
-                        term::set_fg(term::LIGHT_RED);
-                        term::print_str("\nSave failed.\n");
-                        term::set_fg(term::theme_fg());
-                    }
-                    draw_chrome(path, dirty);
-                    render_text(&buf[..len], cursor_idx, &mut scroll_line, &mut scroll_col, path, dirty);
-                }
-                Key::Ctrl(b't') => {
-                    crate::doldoc::toggle_raw();
-                    render_text(&buf[..len], cursor_idx, &mut scroll_line, &mut scroll_col, path, dirty);
-                }
-                Key::Char(c) => {
-                    if len < EDIT_MAX - 1 {
-                        // Insert at cursor
-                        let mut i = len;
-                        while i > cursor_idx {
-                            buf[i] = buf[i - 1];
-                            i -= 1;
-                        }
-                        buf[cursor_idx] = c;
-                        len += 1;
-                        cursor_idx += 1;
-                        dirty = true;
-                        render_text(&buf[..len], cursor_idx, &mut scroll_line, &mut scroll_col, path, dirty);
-                    }
-                }
-                Key::Enter => {
-                    if len < EDIT_MAX - 1 {
-                        let mut i = len;
-                        while i > cursor_idx {
-                            buf[i] = buf[i - 1];
-                            i -= 1;
-                        }
-                        buf[cursor_idx] = b'\n';
-                        len += 1;
-                        cursor_idx += 1;
-                        dirty = true;
-                        render_text(&buf[..len], cursor_idx, &mut scroll_line, &mut scroll_col, path, dirty);
-                    }
-                }
-                Key::Backspace => {
-                    if cursor_idx > 0 {
-                        cursor_idx -= 1;
-                        for i in cursor_idx..len - 1 {
-                            buf[i] = buf[i + 1];
-                        }
-                        len -= 1;
-                        dirty = true;
-                        render_text(&buf[..len], cursor_idx, &mut scroll_line, &mut scroll_col, path, dirty);
-                    }
-                }
-                Key::Delete => {
-                    if cursor_idx < len {
-                        for i in cursor_idx..len - 1 {
-                            buf[i] = buf[i + 1];
-                        }
-                        len -= 1;
-                        dirty = true;
-                        render_text(&buf[..len], cursor_idx, &mut scroll_line, &mut scroll_col, path, dirty);
-                    }
-                }
-                Key::Tab => {
-                    if len < EDIT_MAX - 1 {
-                        let mut i = len;
-                        while i > cursor_idx {
-                            buf[i] = buf[i - 1];
-                            i -= 1;
-                        }
-                        buf[cursor_idx] = b'\t';
-                        len += 1;
-                        cursor_idx += 1;
-                        dirty = true;
-                        render_text(&buf[..len], cursor_idx, &mut scroll_line, &mut scroll_col, path, dirty);
-                    }
-                }
-                Key::Left => {
-                    if cursor_idx > 0 {
-                        cursor_idx -= 1;
-                        render_text(&buf[..len], cursor_idx, &mut scroll_line, &mut scroll_col, path, dirty);
-                    }
-                }
-                Key::Right => {
-                    if cursor_idx < len {
-                        cursor_idx += 1;
-                        render_text(&buf[..len], cursor_idx, &mut scroll_line, &mut scroll_col, path, dirty);
-                    }
-                }
-                Key::Up => {
-                    cursor_idx = move_up(&buf[..len], cursor_idx);
-                    render_text(&buf[..len], cursor_idx, &mut scroll_line, &mut scroll_col, path, dirty);
-                }
-                Key::Down => {
-                    cursor_idx = move_down(&buf[..len], cursor_idx);
-                    render_text(&buf[..len], cursor_idx, &mut scroll_line, &mut scroll_col, path, dirty);
-                }
-                Key::Home => {
-                    cursor_idx = line_start(&buf[..len], cursor_idx);
-                    render_text(&buf[..len], cursor_idx, &mut scroll_line, &mut scroll_col, path, dirty);
-                }
-                Key::End => {
-                    cursor_idx = line_end(&buf[..len], cursor_idx);
-                    render_text(&buf[..len], cursor_idx, &mut scroll_line, &mut scroll_col, path, dirty);
-                }
-                Key::PageUp => {
-                    for _ in 0..EDIT_ROWS {
-                        cursor_idx = move_up(&buf[..len], cursor_idx);
-                    }
-                    render_text(&buf[..len], cursor_idx, &mut scroll_line, &mut scroll_col, path, dirty);
-                }
-                Key::PageDown => {
-                    for _ in 0..EDIT_ROWS {
-                        cursor_idx = move_down(&buf[..len], cursor_idx);
-                    }
-                    render_text(&buf[..len], cursor_idx, &mut scroll_line, &mut scroll_col, path, dirty);
-                }
-                _ => {}
+                term::set_tgt_colors(term::theme_fg(), term::theme_bg());
+                ed.active = false;
+                return false;
             }
+            Key::Ctrl(b'q') => {
+                ed.active = false;
+                term::clear();
+                term::set_tgt_cursor(0, 0);
+                term::set_tgt_colors(term::YELLOW, term::BLACK);
+                term::print_str("Edit cancelled.\n");
+                term::set_tgt_colors(term::theme_fg(), term::theme_bg());
+                return false;
+            }
+            Key::Ctrl(b's') => {
+                let ok = {
+                    let path = path_str(ed);
+                    save_file(path, &ed.buf[..ed.len])
+                };
+                if ok {
+                    ed.dirty = false;
+                    set_status(ed, "Saved.", term::LIGHT_GREEN);
+                } else {
+                    set_status(ed, "Save failed!", term::LIGHT_RED);
+                }
+            }
+            Key::Ctrl(b't') => {
+                crate::doldoc::toggle_raw();
+                set_status(
+                    ed,
+                    if crate::doldoc::is_raw() { "DolDoc: Raw" } else { "DolDoc: Fmt" },
+                    term::LIGHT_CYAN,
+                );
+            }
+            Key::Char(c) => {
+                insert_byte(ed, c);
+            }
+            Key::Enter => {
+                insert_byte(ed, b'\n');
+            }
+            Key::Tab => {
+                insert_byte(ed, b'\t');
+            }
+            Key::Backspace => {
+                if ed.cursor_idx > 0 {
+                    ed.cursor_idx -= 1;
+                    for i in ed.cursor_idx..ed.len - 1 {
+                        ed.buf[i] = ed.buf[i + 1];
+                    }
+                    ed.len -= 1;
+                    ed.dirty = true;
+                }
+            }
+            Key::Delete => {
+                if ed.cursor_idx < ed.len {
+                    for i in ed.cursor_idx..ed.len - 1 {
+                        ed.buf[i] = ed.buf[i + 1];
+                    }
+                    ed.len -= 1;
+                    ed.dirty = true;
+                }
+            }
+            Key::Left => {
+                if ed.cursor_idx > 0 {
+                    ed.cursor_idx -= 1;
+                }
+            }
+            Key::Right => {
+                if ed.cursor_idx < ed.len {
+                    ed.cursor_idx += 1;
+                }
+            }
+            Key::Up => {
+                ed.cursor_idx = move_up(&ed.buf[..ed.len], ed.cursor_idx);
+            }
+            Key::Down => {
+                ed.cursor_idx = move_down(&ed.buf[..ed.len], ed.cursor_idx);
+            }
+            Key::Home => {
+                ed.cursor_idx = line_start(&ed.buf[..ed.len], ed.cursor_idx);
+            }
+            Key::End => {
+                ed.cursor_idx = line_end(&ed.buf[..ed.len], ed.cursor_idx);
+            }
+            Key::PageUp => {
+                for _ in 0..EDIT_ROWS {
+                    ed.cursor_idx = move_up(&ed.buf[..ed.len], ed.cursor_idx);
+                }
+            }
+            Key::PageDown => {
+                for _ in 0..EDIT_ROWS {
+                    ed.cursor_idx = move_down(&ed.buf[..ed.len], ed.cursor_idx);
+                }
+            }
+            _ => {}
         }
-        core::hint::spin_loop();
+
+        render(ed);
+        true
     }
+}
+
+fn insert_byte(ed: &mut EditorState, c: u8) {
+    if ed.len >= EDIT_MAX - 1 {
+        return;
+    }
+    let mut i = ed.len;
+    while i > ed.cursor_idx {
+        ed.buf[i] = ed.buf[i - 1];
+        i -= 1;
+    }
+    ed.buf[ed.cursor_idx] = c;
+    ed.len += 1;
+    ed.cursor_idx += 1;
+    ed.dirty = true;
+}
+
+fn set_status(ed: &mut EditorState, msg: &str, fg: u8) {
+    let b = msg.as_bytes();
+    ed.status_len = b.len().min(ed.status_msg.len());
+    ed.status_msg[..ed.status_len].copy_from_slice(&b[..ed.status_len]);
+    ed.status_fg = fg;
+}
+
+fn path_str(ed: &EditorState) -> &str {
+    core::str::from_utf8(&ed.path[..ed.path_len]).unwrap_or("")
 }
 
 fn save_file(path: &str, content: &[u8]) -> bool {
@@ -240,37 +296,40 @@ fn move_down(buf: &[u8], idx: usize) -> usize {
     next_start + col.min(next_len)
 }
 
-fn draw_chrome(path: &str, dirty: bool) {
-    // Editor-local header; the desktop itself is owned by the WM.
-    for x in 0..term::COLS {
+fn draw_chrome(ed: &EditorState) {
+    let path = path_str(ed);
+    for x in 0..TERM_W {
         term::put_at_colored(x, 0, b' ', term::LIGHT_GRAY, term::DARK_GRAY);
     }
-    term::draw_text_at_colored(1, 0, "Editor: ", term::YELLOW, term::DARK_GRAY);
-    term::draw_text_at_colored(9, 0, path, term::WHITE, term::DARK_GRAY);
+    term::draw_text_at_colored(1, 0, "Ted: ", term::YELLOW, term::DARK_GRAY);
+    let max_path_show = TERM_W.saturating_sub(20);
+    let shown = &path[..path.len().min(max_path_show)];
+    term::draw_text_at_colored(6, 0, shown, term::WHITE, term::DARK_GRAY);
 
-    if dirty {
-        let mark = " [+]";
-        let mark_x = 9 + path.len();
-        if term::COLS > mark_x + mark.len() {
-            term::draw_text_at_colored(mark_x, 0, mark, term::YELLOW, term::DARK_GRAY);
+    if ed.dirty {
+        let mark_x = 6 + shown.len();
+        if TERM_W > mark_x + 4 {
+            term::draw_text_at_colored(mark_x, 0, " [+]", term::YELLOW, term::DARK_GRAY);
         }
     }
 
-    let right = "TempleRust";
-    if term::COLS > right.len() + 2 {
-        term::draw_text_at_colored(term::COLS - right.len() - 1, 0, right, term::LIGHT_CYAN, term::DARK_GRAY);
+    let right = "Terminal";
+    if TERM_W > right.len() + 2 {
+        term::draw_text_at_colored(TERM_W - right.len() - 1, 0, right, term::LIGHT_CYAN, term::DARK_GRAY);
     }
-
-    // Status bar
-    update_status(1, 1);
 }
 
-fn update_status(line: usize, col: usize) {
-    for x in 0..term::COLS {
-        term::put_at_colored(x, term::APP_STATUS_ROW, b' ', term::WHITE, term::DARK_GRAY);
+fn update_status(ed: &EditorState, line: usize, col: usize) {
+    for x in 0..TERM_W {
+        term::put_at_colored(x, STATUS_ROW, b' ', term::WHITE, term::DARK_GRAY);
     }
-    let hints = "<ESC>: Save & Exit   <CTRL-Q>: Abort   <CTRL-S>: Save   <CTRL-T>: Raw";
-    term::draw_text_at_colored(1, term::APP_STATUS_ROW, hints, term::WHITE, term::DARK_GRAY);
+    if ed.status_len > 0 {
+        let msg = core::str::from_utf8(&ed.status_msg[..ed.status_len]).unwrap_or("");
+        term::draw_text_at_colored(1, STATUS_ROW, msg, ed.status_fg, term::DARK_GRAY);
+    } else {
+        let hints = "ESC:Save  ^Q:Quit  ^S:Save  ^T:Raw";
+        term::draw_text_at_colored(1, STATUS_ROW, hints, term::WHITE, term::DARK_GRAY);
+    }
 
     let mut pos_buf = [0u8; 32];
     let mut i = 0;
@@ -279,8 +338,8 @@ fn update_status(line: usize, col: usize) {
     i += copy_str(&mut pos_buf[i..], ", Col ");
     i += put_num(&mut pos_buf[i..], col as u64);
     let s = core::str::from_utf8(&pos_buf[..i]).unwrap_or("");
-    if term::COLS > s.len() + 2 {
-        term::draw_text_at_colored(term::COLS - s.len() - 1, term::APP_STATUS_ROW, s, term::YELLOW, term::DARK_GRAY);
+    if TERM_W > s.len() + 2 {
+        term::draw_text_at_colored(TERM_W - s.len() - 1, STATUS_ROW, s, term::YELLOW, term::DARK_GRAY);
     }
 }
 
@@ -309,19 +368,15 @@ fn put_num(buf: &mut [u8], mut v: u64) -> usize {
     n
 }
 
-fn render_text(
-    buf: &[u8],
-    cursor_idx: usize,
-    scroll_line: &mut usize,
-    scroll_col: &mut usize,
-    path: &str,
-    dirty: bool,
-) {
+fn render(ed: &mut EditorState) {
+    let buf = &ed.buf[..ed.len];
+    let cursor_idx = ed.cursor_idx;
+
     // Compute current line and col of cursor
     let mut cur_line = 0usize;
     let mut cur_col = 0usize;
     let mut line_starts = [0usize; 256];
-    let mut num_lines = 1;
+    let mut num_lines = 1usize;
     line_starts[0] = 0;
 
     for (i, &b) in buf.iter().enumerate() {
@@ -329,11 +384,9 @@ fn render_text(
             cur_line = num_lines - 1;
             cur_col = i - line_starts[cur_line];
         }
-        if b == b'\n' {
-            if num_lines < line_starts.len() {
-                line_starts[num_lines] = i + 1;
-                num_lines += 1;
-            }
+        if b == b'\n' && num_lines < line_starts.len() {
+            line_starts[num_lines] = i + 1;
+            num_lines += 1;
         }
     }
     if cursor_idx == buf.len() {
@@ -342,30 +395,28 @@ fn render_text(
     }
 
     // Adjust vertical scroll to follow cursor
-    if cur_line < *scroll_line {
-        *scroll_line = cur_line;
-    } else if cur_line >= *scroll_line + EDIT_ROWS {
-        *scroll_line = cur_line - EDIT_ROWS + 1;
+    if cur_line < ed.scroll_line {
+        ed.scroll_line = cur_line;
+    } else if cur_line >= ed.scroll_line + EDIT_ROWS {
+        ed.scroll_line = cur_line - EDIT_ROWS + 1;
     }
 
     // Adjust horizontal scroll to follow cursor
-    if cur_col < *scroll_col {
-        *scroll_col = cur_col;
-    } else if cur_col >= scroll_col.saturating_add(term::COLS) {
-        *scroll_col = cur_col.saturating_sub(term::COLS - 1);
+    if cur_col < ed.scroll_col {
+        ed.scroll_col = cur_col;
+    } else if cur_col >= ed.scroll_col.saturating_add(TERM_W) {
+        ed.scroll_col = cur_col.saturating_sub(TERM_W - 1);
     }
 
-    // Always refresh chrome so the [+] marker stays current
-    draw_chrome(path, dirty);
+    draw_chrome(ed);
 
-    // Render screen
     let bg = term::theme_bg();
     let fg = term::theme_fg();
 
     for row in 0..EDIT_ROWS {
         let scr_y = EDIT_TOP + row;
-        let line_num = *scroll_line + row;
-        for x in 0..term::COLS {
+        let line_num = ed.scroll_line + row;
+        for x in 0..TERM_W {
             term::put_at_colored(x, scr_y, b' ', fg, bg);
         }
 
@@ -377,8 +428,8 @@ fn render_text(
                 buf.len()
             };
             let line_bytes = &buf[start..end];
-            let visible_start = *scroll_col;
-            for (abs_col, &b) in line_bytes.iter().enumerate().skip(visible_start).take(term::COLS) {
+            let visible_start = ed.scroll_col;
+            for (abs_col, &b) in line_bytes.iter().enumerate().skip(visible_start).take(TERM_W) {
                 let x = abs_col - visible_start;
                 if (32..=126).contains(&b) {
                     term::put_at_colored(x, scr_y, b, fg, bg);
@@ -389,10 +440,10 @@ fn render_text(
         }
     }
 
-    // Highlight cursor
-    if cur_line >= *scroll_line && cur_line < *scroll_line + EDIT_ROWS {
-        let scr_y = EDIT_TOP + (cur_line - *scroll_line);
-        let scr_x = cur_col.saturating_sub(*scroll_col).min(term::COLS - 1);
+    // Draw inverted-color cursor block
+    if cur_line >= ed.scroll_line && cur_line < ed.scroll_line + EDIT_ROWS {
+        let scr_y = EDIT_TOP + (cur_line - ed.scroll_line);
+        let scr_x = cur_col.saturating_sub(ed.scroll_col).min(TERM_W - 1);
         let ch = if cursor_idx < buf.len() && buf[cursor_idx] != b'\n' {
             buf[cursor_idx]
         } else {
@@ -401,5 +452,5 @@ fn render_text(
         term::put_at_colored(scr_x, scr_y, ch, bg, fg);
     }
 
-    update_status(cur_line + 1, cur_col + 1);
+    update_status(ed, cur_line + 1, cur_col + 1);
 }

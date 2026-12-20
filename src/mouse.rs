@@ -161,6 +161,7 @@ pub fn get_pos() -> (usize, usize) {
     }
 }
 
+#[allow(dead_code)]
 pub fn erase_cursor(px: usize, py: usize) {
     let cw = fb::cell_w().max(1);
     let ch = fb::cell_h().max(1);
@@ -190,8 +191,6 @@ pub fn poll() -> Option<MouseEvent> {
     crate::int::mouse_drain();
     unsafe {
         let m = &mut *core::ptr::addr_of_mut!(MOUSE);
-        let old_x = m.x;
-        let old_y = m.y;
         let mut any_packet = false;
         let mut left = false;
         let mut right = false;
@@ -234,7 +233,8 @@ pub fn poll() -> Option<MouseEvent> {
             if (flags & 0x02) != 0 { right = true; }
             if m.packet_len == 4 {
                 let nib = (m.packet[3] & 0x0f) as i8;
-                wheel = if nib & 0x08 != 0 { nib - 16 } else { nib };
+                let z = if nib & 0x08 != 0 { nib - 16 } else { nib };
+                wheel = wheel.saturating_add(z);
             }
         }
 
@@ -243,12 +243,6 @@ pub fn poll() -> Option<MouseEvent> {
         }
         m.left = left;
         m.right = right;
-        let moved = m.x != old_x || m.y != old_y;
-
-        if moved && m.cursor_visible {
-            erase_cursor(old_x.max(0) as usize, old_y.max(0) as usize);
-            draw_cursor();
-        }
 
         Some(MouseEvent {
             x: m.x as usize,
