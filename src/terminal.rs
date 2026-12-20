@@ -49,11 +49,12 @@ pub fn scroll_wheel(delta: i8) {
     unsafe {
         let off = *core::ptr::addr_of!(VIEW_OFFSET);
         let len = *core::ptr::addr_of!(HIST_LEN);
-        // PS/2 IntelliMouse: Z > 0 scrolls up into history, Z < 0 scrolls down.
+        // Traditional scroll direction: wheel down (delta > 0) moves the
+        // view down (newer lines), wheel up (delta < 0) moves up (older).
         let next = if delta > 0 {
-            off.saturating_add((delta as usize) * 3).min(len)
+            off.saturating_sub((delta as usize) * 3)
         } else {
-            off.saturating_sub((delta.unsigned_abs() as usize) * 3)
+            off.saturating_add((delta.unsigned_abs() as usize) * 3).min(len)
         };
         core::ptr::addr_of_mut!(VIEW_OFFSET).write(next);
         refresh_view();
