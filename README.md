@@ -16,6 +16,14 @@ No libc. No allocator. No preemptive scheduler. No processes. No permissions.
 No networking. Ring 0, single address space — just a screen, a keyboard, sound,
 and a HolyC REPL.
 
+## Is it ready for daily driving?
+
+No. See [DAILY_DRIVING_ANALYSIS.md](DAILY_DRIVING_ANALYSIS.md) for a full
+source-code audit and readiness scorecard (~24% across booting, text editing,
+file management, security, networking, hardware compatibility, multitasking,
+and more). TempleRust is a hobby operating system prototype, not a daily-driver
+OS.
+
 ## Build
 
 Requires a Rust toolchain (the host target is fine), `gcc` for the 16-bit
