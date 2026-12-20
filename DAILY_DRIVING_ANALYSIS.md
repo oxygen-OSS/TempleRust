@@ -298,9 +298,9 @@ Despite not being daily-driver ready, TempleRust achieves notable internal consi
 | Security | 0% | No model whatsoever |
 | Networking | 0% | Not present |
 | Hardware compatibility | 20% | BIOS + PS/2 + VBE only |
-| Multitasking | 0% | Cooperative, single-threaded |
+| Multitasking | 15% | Multiple WM windows (Terminal, Calculator, File Manager, System Monitor) can run simultaneously, but fullscreen apps (`Snake`, `Life`, `Lines`, `Bench`) leave the compositor and block the entire system. No preemptive scheduler. |
 
-**Overall readiness: ~24% — Not ready for daily driving.**
+**Overall readiness: ~25% — Not ready for daily driving.**
 
 ---
 
