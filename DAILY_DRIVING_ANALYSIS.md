@@ -3,7 +3,7 @@
 ## A Technical Assessment of a TempleOS-Inspired Operating System Prototype
 
 **Repository:** `https://github.com/oxygen-OSS/TempleRust`  
-**Commit analyzed:** `7882a32` (HEAD of `main`)  
+**Commit analyzed:** `c428ebe` (HEAD of `main`, with uncommitted working-tree changes)  
 **Kernel size:** 363,314 bytes (710 sectors)  
 **Disk image:** `build/temple-rust.img` (365,568 bytes)  
 **Toolchain:** `rustc` (host target), `gcc`, `ld.lld`, `python3`  
@@ -13,9 +13,11 @@
 
 ## Abstract
 
-TempleRust is a freestanding, TempleOS-inspired operating system prototype written entirely in Rust with zero external dependencies. It boots from a hand-written BIOS/MBR bootloader through a two-stage loader into 64-bit long mode, executing in ring 0 within a single address space. The system provides a DolDoc hypertext document engine, a HolyC-style REPL with command history, a pixel-precise compositing window manager with movable application windows, a PC speaker audio subsystem with music macro playback, an in-memory RedSea-style virtual filesystem, and an ahead-of-time compiled HolyC subset (`hcc`) whose flat `HC01` blobs run directly in ring 0.
+TempleRust is a freestanding, TempleOS-inspired operating system prototype written entirely in Rust with zero external dependencies. It boots from a hand-written BIOS/MBR bootloader through a two-stage loader into 64-bit long mode, executing in ring 0 within a single address space. The system provides a DolDoc hypertext document engine, a HolyC-style REPL with command history, a **pixel-based compositing window manager with movable and resizable application windows**, a PC speaker audio subsystem with music macro playback, an in-memory RedSea-style virtual filesystem, and an ahead-of-time compiled HolyC subset (`hcc`) whose flat `HC01` blobs run directly in ring 0.
 
 This report evaluates TempleRust's suitability for **daily driving** — defined as routine, productive, personal computing use (document editing, file management, software development, media consumption, networking, multitasking, and system administration). Based on a complete source-code audit of 27 kernel modules (~7,400 lines), two bootloader stages, the host-side AOT compiler, and two host-side validation tools, TempleRust is **not ready for daily driving**. It is a functional, architecturally consistent, and technically interesting hobby operating system, but it lacks networking, persistent multi-user storage, memory protection, preemptive scheduling, a security model, modern hardware support, and a usable application ecosystem beyond its own demo apps and shell builtins.
+
+**Since the previous audit, the desktop architecture was rewritten from a fixed cell-based pipeline to a pixel-based compositor with double buffering, window resizing, and dynamic terminal geometry.** This makes the system meaningfully more pleasant to use interactively, but it does not touch the hard daily-driving blockers (no networking, no persistent storage, no security model, no preemptive multitasking, no USB/SATA/NVMe drivers).
 
 ---
 
@@ -43,8 +45,16 @@ The boot chain consists of three stages:
 
 - **Identity-mapped 4 GiB**: Every virtual address equals its physical address (page tables at `0x90000`, PML4 → PDPT → four PDs with 2 MiB pages).
 - **Kernel at `0x10000`**: Limited to ~512 KiB (`0x80000 - 0x10000`) by `build.sh` before page tables at `0x90000`.
+- **Backbuffer at `0x0100_0000`**: A dedicated 16 MiB identity-mapped pixel backbuffer for double-buffered compositing (linear 32-bpp modes only). `fb::begin_frame()` redirects drawing here; `fb::present()` copies it to the visible framebuffer.
 - **HC01 app blobs at `0x200000`**: AOT-compiled HolyC programs are copied here and called directly in ring 0.
 - **HolyC API at `0x68000`**: Fixed-address kernel services (`HC_Print`, `HC_Fill`, `HC_Key`, `HC_FBADDR`, etc.) placed in `.hcapi` / `.hcapi.data` sections by `linker.ld`, resolvable by `hcc` as absolute `CALL rel32` targets.
+- **High-RAM window surfaces (above 32 MiB)**: Identity-mapped arenas outside the kernel's `.bss` budget, each 2 MiB:
+  - `0x0200_0000` — Calculator pixel surface
+  - `0x0220_0000` — File Manager pixel surface
+  - `0x0240_0000` — System Monitor pixel surface
+  - `0x0260_0000` — Terminal pixel surface
+  - `0x0280_0000` — Terminal live text model (up to 256×128 cells)
+  - `0x0282_0000` — Terminal scrollback history (256 lines)
 - **Fake framebuffer statics at `0x300000`**: Used by `blobhost` (host tool); on real hardware, `HC_FBADDR` points at the VBE framebuffer.
 
 ### 2.3 Concurrency Model
@@ -53,10 +63,12 @@ There is **no preemptive scheduler**, **no processes**, and **no threads**. The 
 
 1. Polls keyboard and mouse once per frame.
 2. Runs each open window's `frame()` callback.
-3. Composites desktop + windows directly to the framebuffer.
+3. Composites desktop + windows directly to the framebuffer (via backbuffer).
 4. Calls `term::frame_wait()`, which sleeps via `hlt` until the next frame deadline (default 60 FPS cap) or a keystroke arrives.
 
 Applications that block (e.g. `HC_WaitKey`, `snake()`, `demo_life()`, `demo_lines()`) block the entire system. There is no way to run two long-running computations concurrently.
+
+Within those limits, cooperative multitasking is genuinely usable: multiple WM windows (Terminal, Calculator, File Manager, System Monitor) are live and redrawn every frame, can be arranged by dragging and resizing, and switching focus between them is immediate — you can keep a terminal, calculator, and system monitor open at the same time. Multiple WM windows (Terminal, Calculator, File Manager, System Monitor) can be open and redrawn simultaneously, but they are cooperatively scheduled within the single compositor frame.
 
 ### 2.4 Security Model
 
@@ -97,6 +109,7 @@ Strengths:
 - Volatile `mem*`/`bcmp`/`strlen` implementations prevent LLVM from misoptimizing.
 - `panic_handler` prints to the terminal and halts with `cli; hlt`.
 - `rust_eh_personality` is a no-op (no unwinding, `panic = "abort"`).
+- `-C no-redzone=yes` (`.cargo/config.toml`) so interrupt entry on the current stack is safe.
 
 Weaknesses:
 - A panic halts the entire system; there is no recovery, no coredump, no debugger interface.
@@ -119,40 +132,47 @@ Weaknesses:
 - No touchpad gestures, no multi-button beyond left/right, no touchscreen.
 - Mouse is polled once per frame; rapid movements are coalesced (acceptable for a cursor, less so for precise selection).
 
-### 3.4 Graphics (`src/fb.rs`, `src/vga.rs`, `src/term.rs`)
+### 3.4 Graphics (`src/fb.rs`, `src/vga.rs`, `src/term.rs`, `src/gfx.rs`)
 
-**Status:** Functional, dual-backend.
+**Status:** Functional, dual-backend, now pixel-based with double buffering.
 
 Strengths:
 - VBE linear framebuffer (16/24/32 bpp) with `dispi_write` runtime mode switching.
 - Planar VGA mode 12h (640×480×16) fallback using set/reset and write-mode-2 hardware tricks.
+- **Double buffering**: 16 MiB backbuffer at `0x0100_0000`; `begin_frame()`/`present()` copy to scanout on each compositor frame, eliminating tearing during window drag and resize.
 - CP437 256-glyph font (`src/font.rs`, 16 rows per glyph, aspect-corrected centering).
-- Cell renderer: fixed 80×30 grid, cells scaled to framebuffer geometry.
-- `draw_glyph_at_px()` supports sub-cell pixel positioning (added for pixel-precise WM dragging).
+- Dynamic font scaling: 2× on ≥720p screens, 1× below; derived from framebuffer geometry (no fixed 80×30 grid).
+- Pixel-level text primitives: `draw_text_px()`, `draw_text_clipped_px()`, `draw_text_right_px()`, `draw_glyph_px()`.
+- `src/gfx.rs`: palette-indexed pixel surface API (`fill_rect`, `clear`, `draw_char`, `draw_text`, `stroke_rect`, `save()`/`restore()`) used by all WM app windows.
 - Frame pacing with measured FPS, configurable cap (1–120 FPS), `hlt`-based idle.
 
 Weaknesses:
-- Fixed 80×30 cell grid regardless of resolution; at 1920×1080, cells are 24×36 pixels — very large text.
 - No anti-aliasing, no subpixel rendering, no cursor blinking in the WM (only in terminal).
-- No double buffering at the cell level; `repaint()` redraws all 2,400 cells every frame (acceptable at 60 FPS on modern hardware, but the WM now draws windows directly to the framebuffer, bypassing the cell buffer for moving content).
+- No double buffering at the cell level (the backbuffer is whole-framebuffer only).
+- Fixed palette of 16 colors; no truecolor beyond the VBE mode selection.
 
 ### 3.5 Window Manager (`src/wm.rs`)
 
-**Status:** Functional compositor with known flicker issues.
+**Status:** Functional pixel-based compositor with movable **and resizable** windows; flicker fixed.
 
 Strengths:
 - Painter's-algorithm compositor over a white desktop with top panel (clock + FPS).
-- Movable windows with pixel-precise dragging (no grid snap; pixel-relative `GRACK_DX/DY` offset).
+- **Movable windows with pixel-precise dragging** (no grid snap; pixel-relative `DRAG_DX/DY` offset).
+- **Window resizing** with edge grips (left/right/top/bottom), minimum size clamping, and aspect-preserving reflow of app content.
 - Title bars with `[X]` close button, focus/raise on click, z-order management.
 - Up to 6 concurrent windows.
-- Terminal, Calculator, File Manager, System Monitor as WM windows.
-- `fill_uncovered_desktop()` erases only desktop pixels not covered by windows (reduces trail artifacts).
+- Terminal, Calculator, File Manager, System Monitor as WM windows, each drawing into its own 2 MiB pixel surface in high RAM.
+- `fb::blit_indexed()` composites each window surface to the framebuffer, clipped to the window rectangle.
+- Desktop base is drawn once per frame before windows (one pass), eliminating the flicker that previously flashed windows to white during drag.
+- Window reflow on framebuffer resolution change (clamp + reposition all windows).
+- Pixel-accurate hit-testing for title bars, close buttons, resize grips, and client areas.
+- Panel launched apps via mouse click on top-panel buttons.
 
 Weaknesses:
-- **Flicker during drag**: The desktop is redrawn every frame before windows are composited; on slow framebuffer writes this is visible as flashing. The author acknowledges residual flicker.
-- No window resizing, no minimize, no maximize, no window decorations beyond `[X]`.
+- No window minimize, no maximize, no window decorations beyond `[X]`.
 - No window menu, no Alt+Tab, no taskbar beyond the top panel launchers.
 - No transparency, no shadows, no animations.
+- Windows are not persistent across resolution changes beyond clamping.
 
 ### 3.6 Shell and REPL (`src/shell.rs`, `src/expr.rs`)
 
@@ -165,6 +185,7 @@ Strengths:
 - Builtins: `Dir`, `Cd`, `Pwd`, `Type`/`Cat`, `Ted`, `Del`, `MkDir`, `Beep`, `Snd`, `Play`, `MemRep`, `CpuRep`, `Date`/`Time`, `Who`, `DocToggle`, `Cls`, `Help`, `About`, `Ver`, `Bench`, `Fps`, `Video`, `Snake`, `Life`, `Lines`, `Run`, `Reboot`, `Halt`, `Calc`, `Echo`.
 - Fullscreen commands (`Snake`, `Life`, `Lines`, `Bench`) temporarily leave the WM and draw to the raw screen.
 - `hcapps::cmd_run()` validates HC01 headers (magic, lengths, entry/data offsets) before copying to `0x200000` and calling entry in ring 0.
+- Demos are now resolution-adaptive: Snake and Life size to `term::cols()`/`term::rows()` instead of hardcoded 80×30.
 
 Weaknesses:
 - No command piping, no redirection (`>`, `|`, `<`), no backgrounding (`&`).
@@ -199,6 +220,7 @@ Strengths:
 - Raw mode toggle (`<CTRL-T>` / `DocToggle;`) shows source markup.
 - Color names and numeric indices (0–15).
 - Used for `Dir`, `Help`, `About`, VFS documents, and editor content.
+- `$TX+CX`/`$TX+RD` centering uses `term::active_cols()` (adapts to current console width).
 
 Weaknesses:
 - No image embedding, no tables, no lists, no document linking beyond `$LK`.
@@ -210,18 +232,20 @@ Weaknesses:
 
 Strengths:
 - Non-blocking state machine; keystrokes routed from the Terminal window frame loop.
-- Arrow/Home/End/PageUp/PageDown navigation with line-aware column preservation.
+- Arrow/Home/End/PageUp/PageDown navigation with line-aware column preservation; page size adapts to terminal height.
 - Insert/Enter/Tab/Backspace/Delete; 2 KiB buffer limit.
 - Dirty mark (`[+]`), status bar (`Ln X, Col Y`), save (Ctrl-S / Esc), abort (Ctrl-Q), raw DolDoc toggle (Ctrl-T).
 - Horizontal scroll for lines wider than the window.
+- Dynamic sizing via `term::tgt_w()`/`term::tgt_h()` (no fixed 76×22 assumption).
+- `refresh()` re-renders after the Terminal window changes size.
 
 Weaknesses:
 - **2 KiB buffer limit**: Unsuitable for any document longer than a few screens.
-- Runs inside the 76×22 Terminal window; no fullscreen mode.
+- Runs inside the Terminal window; no fullscreen mode.
 - No cut/copy/paste, no search/replace, no syntax highlighting, no undo/redo.
 - Saves to the volatile VFS; lost on reboot.
 
-### 3.9 Audio (`src/sound.rs`)
+### 3.10 Audio (`src/sound.rs`)
 
 **Status:** Functional PC speaker driver.
 
@@ -234,7 +258,7 @@ Weaknesses:
 - PC speaker only; no sound card, no USB audio, no HDMI audio, no mixer.
 - Playback is CPU-blocking spin-loop; nothing else runs during `Play()`.
 
-### 3.10 AOT HolyC Compiler (`hcc/src/main.rs`)
+### 3.11 AOT HolyC Compiler (`hcc/src/main.rs`)
 
 **Status:** Functional host-side compiler.
 
@@ -245,11 +269,12 @@ Strengths:
 - Data model: 64-bit integers in `rax`; push/pop discipline with stack alignment tracking.
 - Locals at fixed RBP offsets; `I64/U64/U8/U0` types.
 - Value-tracking compiler; deterministic codegen.
+- Constant folding optimization.
 
 Weaknesses:
 - **Host-only**: Cannot compile inside the OS; requires a Rust toolchain on the host.
 - Single file (`main.rs`); no separate lexer/parser/codegen crates.
-- No optimizer beyond constant folding (per conversation history); no dead-code elimination.
+- No optimizer beyond constant folding; no dead-code elimination.
 - Language subset is small; no structs, no arrays, no function pointers, no floats.
 
 ---
@@ -277,10 +302,11 @@ Despite not being daily-driver ready, TempleRust achieves notable internal consi
 
 1. **Zero external dependencies**: `Cargo.lock` contains only `temple-rust` itself. The kernel compiles with `rustc` alone.
 2. **Clean ring-0 ABI**: `.hcapi` fixed-address symbols allow AOT-compiled apps to call kernel services with plain `CALL rel32`, exactly as TempleOS intended.
-3. **Working compositor**: Movable, focusable, closable windows with pixel-precise dragging and a persistent desktop panel.
+3. **Working pixel compositor**: Movable, focusable, closable, **resizable** windows with pixel-precise dragging, double-buffered compositing, and a persistent desktop panel.
 4. **Functional input stack**: PS/2 keyboard with scancode translation, mouse with wheel support, cursor drawn at pixel precision.
 5. **Audio**: PC speaker beeps and TempleOS music macro playback work.
-6. **Build pipeline**: `build.sh` performs a two-pass kernel link (harvest `HC_*` addresses, compile apps, embed blobs, relink) reliably.
+6. **Dynamic terminal**: Terminal window resizes with the framebuffer, supports scrollback history (256 lines), dirty rendering, and wheel scrollback.
+7. **Build pipeline**: `build.sh` performs a two-pass kernel link (harvest `HC_*` addresses, compile apps, embed blobs, relink) reliably.
 
 ---
 
@@ -289,26 +315,26 @@ Despite not being daily-driver ready, TempleRust achieves notable internal consi
 | Criterion | % Ready | Notes |
 |-----------|---------|-------|
 | Boots reliably | 80% | BIOS/VBE works; no UEFI |
-| Text editing | 40% | Ted works but 2 KiB buffer, volatile storage |
-| File management | 20% | In-memory VFS, 32 files, 2 KiB each, lost on reboot |
+| Text editing | 45% | Ted works with dynamic sizing, dirty rendering, and horizontal scroll, but 2 KiB buffer, volatile storage |
+| File management | 25% | FileMgr is now a proper resizable pixel WM window with inline view/edit, but in-memory VFS, 32 files, 2 KiB each, lost on reboot |
 | Software development | 20% | hcc is host-only; no in-OS compiler |
 | Multimedia | 20% | PC speaker only; no codecs, no containers |
-| Gaming | 40% | Snake, Life, Lines demos are functional |
+| Gaming | 45% | Snake, Life, Lines demos are functional and now resolution-adaptive |
 | System administration | 20% | MemRep, CpuRep, Date, Who exist; no package manager, no logs |
 | Security | 0% | No model whatsoever |
 | Networking | 0% | Not present |
 | Hardware compatibility | 20% | BIOS + PS/2 + VBE only |
-| Multitasking | 15% | Multiple WM windows (Terminal, Calculator, File Manager, System Monitor) can run simultaneously, but fullscreen apps (`Snake`, `Life`, `Lines`, `Bench`) leave the compositor and block the entire system. No preemptive scheduler. |
+| Multitasking | 35% | Multiple WM windows (Terminal, Calculator, File Manager, System Monitor) run concurrently within one compositor frame; all are live and redrawn every frame, movable and resizable with flicker-free pixel-precise drag, focus/raise on click, and windows can spawn other windows (File Manager launching Ted inside Terminal). Cooperative only — no preemptive scheduler, no processes, no background execution. Fullscreen apps (`Snake`, `Life`, `Lines`, `Bench`) and `HC_WaitKey`/`HC_Sleep` still block the entire system, and any app can corrupt the kernel since everything runs in ring 0. |
 
-**Overall readiness: ~25% — Not ready for daily driving.**
+**Overall readiness: ~28% — Not ready for daily driving.**
 
 ---
 
 ## 7. Conclusion
 
-TempleRust is a **hobby operating system prototype** that successfully implements a TempleOS-inspired design in Rust: ring 0, single address space, DolDoc documents, HolyC commands, a compositing WM, PC speaker audio, and an AOT HolyC compiler. It is architecturally coherent, dependency-free, and bootable.
+TempleRust is a **hobby operating system prototype** that successfully implements a TempleOS-inspired design in Rust: ring 0, single address space, DolDoc documents, HolyC commands, a pixel-based compositing WM, PC speaker audio, and an AOT HolyC compiler. It is architecturally coherent, dependency-free, and bootable.
 
-However, **it is not suitable for daily driving** in any conventional sense. It lacks networking, persistent storage, memory protection, preemptive multitasking, modern hardware drivers (USB, SATA/NVMe, audio codecs, Wi-Fi), a security model, and a usable application ecosystem. Every file created is lost on reboot; any application can corrupt the kernel; the system cannot connect to the internet.
+The desktop experience has improved substantially since the last audit: windows are now resizable, dragging is flicker-free, the terminal is dynamic with scrollback, all apps draw into pixel surfaces, and the whole thing is double-buffered. However, **it is not suitable for daily driving** in any conventional sense. It lacks networking, persistent storage, memory protection, preemptive multitasking, modern hardware drivers (USB, SATA/NVMe, audio codecs, Wi-Fi), a security model, and a usable application ecosystem. Every file created is lost on reboot; any application can corrupt the kernel; the system cannot connect to the internet.
 
 For a user seeking a daily-driver operating system, TempleRust is not a candidate. For a user interested in operating systems internals, TempleOS nostalgia, or freestanding Rust systems programming, it is a valuable and functional platform.
 
@@ -320,27 +346,28 @@ For a user seeking a daily-driver operating system, TempleRust is not a candidat
 
 | File | Lines | Role |
 |------|-------|------|
-| `src/main.rs` | 188 | Kernel entry, freestanding runtime, panic handler |
+| `src/main.rs` | 189 | Kernel entry, freestanding runtime, panic handler |
 | `src/int.rs` | 541 | IDT, 8259 PIC, PS/2 rings, PIT one-shot |
 | `src/keyboard.rs` | 206 | PS/2 scancode set 1 translation |
-| `src/mouse.rs` | 275 | PS/2 mouse, IntelliMouse wheel, cursor rendering |
-| `src/fb.rs` | 315 | Framebuffer, VBE dispi, glyph rendering |
+| `src/mouse.rs` | 254 | PS/2 mouse, IntelliMouse wheel, cursor rendering |
+| `src/fb.rs` | 495 | Framebuffer, VBE dispi, glyph rendering, backbuffer, blit_indexed |
 | `src/vga.rs` | 141 | Planar VGA mode 12h fallback |
-| `src/term.rs` | 728 | 80×30 cell renderer, FPS pacing, fmt macros |
+| `src/term.rs` | 658 | Shared text console renderer, frame pacing, fmt macros |
+| `src/gfx.rs` | 190 | Pixel surface drawing for WM app windows |
 | `src/doldoc.rs` | 231 | DolDoc markup parser/renderer |
 | `src/vfs.rs` | 450 | In-memory RedSea VFS |
-| `src/editor.rs` | 456 | Ted inline editor (Terminal window) |
-| `src/terminal.rs` | 416 | Terminal window, REPL input, scrollback |
-| `src/wm.rs` | 592 | Compositing window manager |
-| `src/filemgr.rs` | 361 | Dual-pane graphical file manager |
-| `src/calc_gui.rs` | 252 | Graphical calculator window |
-| `src/sysmon.rs` | 285 | Live system monitor window |
+| `src/editor.rs` | 473 | Ted inline editor (Terminal window) |
+| src/terminal.rs | 834 | Terminal window (pixel surface, dynamic geometry, scrollback) |
+| `src/wm.rs` | 750 | Pixel-based compositing window manager |
+| `src/filemgr.rs` | 561 | Dual-pane graphical file manager (pixel WM window) |
+| `src/calc_gui.rs` | 333 | Graphical calculator window (pixel WM window) |
+| `src/sysmon.rs` | 377 | Live system monitor window (pixel WM window) |
 | `src/hcapi.rs` | 265 | Fixed-address HolyC kernel ABI (`HC_*`) |
 | `src/hcapps.rs` | 113 | HC01 blob loader (`Run Name;`) |
-| `src/shell.rs` | 1266 | HolyC REPL, command dispatcher, demos |
+| `src/shell.rs` | 1278 | HolyC REPL, command dispatcher, demos |
 | `src/expr.rs` | 122 | Recursive-descent integer evaluator |
 | `src/sound.rs` | 191 | PC speaker, music macro player |
-| `src/font.rs` | 264 | CP437 256-glyph font data |
+| `src/font.rs` | ~264 | CP437 256-glyph font data |
 | `boot/boot.S` | 54 | Stage 1 MBR |
 | `boot/stage2.S` | 411 | Stage 2 VBE loader, long mode entry |
 | `hcc/src/main.rs` | ~1,200 | Host-side AOT HolyC compiler |
