@@ -7,15 +7,6 @@
 //! — no linker, no object files, no relocations, exactly TempleOS AOT:
 //!
 //! ```text
-//! +0  u32 magic 0x31304348 ("HC01")</think><tool_call>edit<arg_key>newString</arg_key><arg_value>// -------------------------------------------------------------------------
-
-//! hcc — an ahead-of-time compiler for the HolyC subset used by this OS.
-//!
-//! hcc reads an `.HC` source file plus the kernel's fixed-address API table
-//! (`build/kernel_api.nm`) and emits a flat x86-64 blob with an HC01 header
-//! — no linker, no object files, no relocations, exactly TempleOS AOT:
-//!
-//! ```text
 //! +0  u32 magic 0x31304348 ("HC01")
 //! +4  u32 entry_offset   (blob offset of Main, or the first function)
 //! +8  u32 total_len
@@ -137,7 +128,7 @@ fn fail(msg: &str, line: u32) -> ! {
 enum Tok {
     Idx(String),
     N(u64),
-    Ch(u8),
+    Ch(u64),
     S(Vec<u8>),
     P(String),
 }
@@ -244,10 +235,7 @@ impl Lex {
             let ln = self.ln;
             let c = self.peek();
             if c == b'#' {
-                while !self.eof() && self.peek() != b'\n' {
-                    self.next();
-                }
-                continue;
+                self.err("preprocessor directives (#include, #define, #exe) are not supported");
             }
             let k = if c.is_ascii_alphabetic() || c == b'_' {
                 let mut s = Vec::new();
@@ -294,26 +282,34 @@ impl Lex {
                 Tok::S(bs)
             } else if c == b'\'' {
                 self.next();
-                let v = if self.peek() == b'\\' {
-                    self.next();
-                    self.escape()
-                } else {
-                    self.next()
-                };
-                if self.next() != b'\'' {
-                    self.err("unterminated char literal");
+                let mut v = 0u64;
+                let mut n = 0;
+                while self.peek() != b'\'' {
+                    if self.eof() || n == 8 {
+                        self.err("bad char literal");
+                    }
+                    let ch = self.next();
+                    let ch = if ch == b'\\' { self.escape() } else { ch };
+                    v |= (ch as u64) << (8 * n);
+                    n += 1;
                 }
+                self.next();
                 Tok::Ch(v)
             } else {
                 let two = [c, self.peek2()];
                 let is_two = matches!(&two[..], b"<<" | b">>" | b"==" | b"!=" | b"<=" | b">="
                     | b"&&" | b"||" | b"++" | b"--" | b"+=" | b"-=" | b"*=" | b"/=" | b"%="
-                    | b"&=" | b"|=" | b"^=");
-                if is_two {
+                    | b"&=" | b"|=" | b"^=" | b"^^");
+                let three = self.b.get(self.i..self.i + 3).unwrap_or(b"");
+                if matches!(three, b"<<=" | b">>=" | b"...") {
+                    let t = String::from_utf8_lossy(three).into_owned();
+                    self.i += 3;
+                    Tok::P(t)
+                } else if is_two {
                     self.next();
                     self.next();
                     Tok::P(String::from_utf8_lossy(two.as_slice()).into_owned())
-                } else if b"(){}[];,=+-*/%<>!~&|".contains(&c) {
+                } else if b"(){}[];,=+-*/%<>!~&|^:`".contains(&c) {
                     self.next();
                     Tok::P((c as char).to_string())
                 } else {
@@ -344,6 +340,9 @@ enum Expr {
     Log(bool, Box<Expr>, Box<Expr>),
     Asg(Option<String>, Box<Expr>, Box<Expr>),
     Inc(Box<Expr>, i64),
+    Addr(Box<Expr>),
+    Chain(Box<Expr>, Vec<(String, Expr)>),
+    Skip, // omitted argument: f(,3)
 }
 
 #[derive(Clone, Debug)]
@@ -366,6 +365,10 @@ enum St {
     Brk,
     Cont,
     Blk(Vec<St>),
+    Switch(String, Vec<(i64, i64, usize)>, Option<usize>, Vec<St>),
+    Case(usize),
+    Goto(String),
+    Label(String),
 }
 
 #[derive(Clone, Debug)]
@@ -373,7 +376,7 @@ struct FnDef {
     name: String,
     ret: B,
     line: u32,
-    params: Vec<(String, Ty)>,
+    params: Vec<(String, Ty, Option<Expr>)>,
     body: Vec<St>,
 }
 
@@ -425,6 +428,55 @@ impl P {
     }
     fn is_kw(&self, kw: &str) -> bool {
         matches!(&self.peek().k, Tok::Idx(s) if s == kw)
+    }
+
+    fn pun_at(&self, k: usize, p: &str) -> bool {
+        matches!(self.ts.get(self.i + k).map(|t| &t.k), Some(Tok::P(x)) if x == p)
+    }
+    fn type_at(&self, k: usize) -> bool {
+        matches!(self.ts.get(self.i + k).map(|t| &t.k), Some(Tok::Idx(x)) if TYPES.contains(&x.as_str()))
+    }
+
+    fn case_value(&mut self) -> i64 {
+        self.const_expr() as i64
+    }
+
+    fn switch(&mut self, ln: u32) -> St {
+        self.i += 1;
+        let close = if self.eat("[") { "]" } else { self.want("("); ")" };
+        let value = self.assign_expr();
+        self.want(close);
+        self.want("{");
+        let var = format!("$switch{}", self.i);
+        let (mut cases, mut default, mut body) = (Vec::new(), None, Vec::new());
+        let (mut next, mut label) = (0i64, 0usize);
+        while !self.at_pun("}") {
+            if self.is_kw("case") {
+                self.i += 1;
+                let lo = if self.at_pun(":") { next } else { self.case_value() };
+                let hi = if self.eat("...") { self.case_value() } else { lo };
+                self.want(":");
+                next = hi.wrapping_add(1);
+                cases.push((lo, hi, label));
+                body.push(St::Case(label));
+                label += 1;
+            } else if self.is_kw("default") {
+                self.i += 1;
+                self.want(":");
+                default = Some(label);
+                body.push(St::Case(label));
+                label += 1;
+            } else if self.is_kw("start") || self.is_kw("end") {
+                fail("sub_switch start:/end: blocks are not supported yet", self.peek().ln);
+            } else if self.i >= self.ts.len() {
+                fail("unterminated switch", ln);
+            } else {
+                body.push(self.statement(true));
+            }
+        }
+        self.want("}");
+        let tmp = Decl { name: var.clone(), ty: Ty::B(B::I64), elems: 0, init: Some(value) };
+        St::Blk(vec![St::Decl(tmp), St::Switch(var, cases, default, body)])
     }
 
     fn ident(&mut self) -> String {
@@ -580,6 +632,52 @@ impl P {
             let body = Box::new(self.stmt_or_block(true));
             return St::For(Box::new(init), cond, post, body);
         }
+        if self.is_kw("switch") {
+            return self.switch(ln);
+        }
+        if self.is_kw("goto") {
+            self.i += 1;
+            let name = self.ident();
+            self.want(";");
+            return St::Goto(name);
+        }
+        if matches!(self.peek().k, Tok::Idx(_)) && self.pun_at(1, ":") {
+            let name = self.ident();
+            self.i += 1;
+            return St::Label(name);
+        }
+        if let Tok::Ch(v) = self.peek().k {
+            // 'ab'; and '' var; are sent to PutChars.
+            if v == 0 || self.pun_at(1, ";") {
+                self.i += 1;
+                let out = if v == 0 {
+                    vec![St::Expr(Expr::Call("Putc".into(), vec![self.assign_expr()]))]
+                } else {
+                    v.to_le_bytes()
+                        .iter()
+                        .take_while(|&&c| c != 0)
+                        .map(|&c| St::Expr(Expr::Call("Putc".into(), vec![Expr::Lit(c as u64)])))
+                        .collect()
+                };
+                self.want(";");
+                return St::Blk(out);
+            }
+        }
+        if let Tok::S(bs) = self.peek().k.clone() {
+            // "fmt",a,b;  and  "" fmt_var,a,b;
+            self.i += 1;
+            let mut args = Vec::new();
+            if bs.len() == 1 && !self.at_pun(";") && !self.at_pun(",") {
+                args.push(self.assign_expr());
+            } else {
+                args.push(Expr::Str(self.intern(bs)));
+            }
+            while self.eat(",") {
+                args.push(self.assign_expr());
+            }
+            self.want(";");
+            return St::Expr(Expr::Call("Print".into(), args));
+        }
         if self.is_kw("return") {
             self.i += 1;
             let e = if self.at_pun(";") { None } else { Some(self.assign_expr()) };
@@ -602,10 +700,7 @@ impl P {
             }
             return St::Cont;
         }
-        let mut e = self.assign_expr();
-        if let Expr::Str(_) = e {
-            e = Expr::Call("Print".into(), vec![e]);
-        }
+        let e = self.assign_expr();
         self.want(";");
         St::Expr(e)
     }
@@ -615,7 +710,16 @@ impl P {
     fn postfix(&mut self) -> Expr {
         let mut e = self.primary();
         loop {
-            if self.at_pun("[") {
+            if self.at_pun("(") && self.type_at(1) {
+                self.i += 1;
+                let b = self.type_base();
+                let mut ptr = false;
+                while self.eat("*") {
+                    ptr = true;
+                }
+                self.want(")");
+                e = Expr::Cast(if ptr { Ty::P(b) } else { Ty::B(b) }, Box::new(e));
+            } else if self.at_pun("[") {
                 self.i += 1;
                 let ix = self.assign_expr();
                 self.want("]");
@@ -643,21 +747,28 @@ impl P {
             }
             Tok::Ch(v) => {
                 self.i += 1;
-                Expr::Lit(v as u64)
+                Expr::Lit(v)
             }
             Tok::S(bs) => {
                 self.i += 1;
                 let id = self.intern(bs);
                 Expr::Str(id)
             }
+            Tok::P(x) if x == "(" => {
+                self.i += 1;
+                let e = self.assign_expr();
+                self.want(")");
+                e
+            }
             Tok::Idx(name) => {
                 self.i += 1;
-                if self.at_pun("(") {
+                if self.at_pun("(") && !self.type_at(1) {
                     self.i += 1;
                     let mut args = Vec::new();
                     if !self.at_pun(")") {
                         loop {
-                            args.push(self.assign_expr());
+                            let skip = self.at_pun(",") || self.at_pun(")");
+                            args.push(if skip { Expr::Skip } else { self.assign_expr() });
                             if !self.eat(",") {
                                 break;
                             }
@@ -669,29 +780,27 @@ impl P {
                     Expr::Id(name)
                 }
             }
-            _ => self.unary(),
+            t => fail(&format!("unexpected {t:?} in expression"), self.peek().ln),
         }
     }
 
     fn unary(&mut self) -> Expr {
-        let _ = 0;
         match self.peek().k.clone() {
             Tok::P(x) if x == "(" => {
-                self.i += 1;
-                if self.at_type() {
-                    let b = self.type_base();
-                    let mut ptr = false;
-                    while self.eat("*") {
-                        ptr = true;
-                    }
-                    self.want(")");
-                    let ty = if ptr { Ty::P(b) } else { Ty::B(b) };
-                    let e = self.unary();
-                    return Expr::Cast(ty, Box::new(e));
+                if self.type_at(1) {
+                    fail("HolyC casts are postfix: write x(U8*), not (U8*)x", self.peek().ln);
                 }
-                let e = self.assign_expr();
-                self.want(")");
-                e
+                // parenthesised expression; postfix ops may follow it
+                self.postfix()
+            }
+            Tok::P(x) if x == "++" || x == "--" => {
+                self.i += 1;
+                let op = if x == "++" { "+=" } else { "-=" };
+                Expr::Asg(Some(op.into()), Box::new(self.unary()), Box::new(Expr::Lit(1)))
+            }
+            Tok::P(x) if x == "&" => {
+                self.i += 1;
+                Expr::Addr(Box::new(self.unary()))
             }
             Tok::P(x) if x == "-" => {
                 self.i += 1;
@@ -719,6 +828,7 @@ impl P {
 
     fn bin_expr(&mut self, min_bp: u8) -> Expr {
         let mut lhs = self.unary();
+        let mut chaining = false;
         loop {
             let op = match &self.peek().k {
                 Tok::P(p) => p.clone(),
@@ -730,6 +840,19 @@ impl P {
             };
             self.i += 1;
             let rhs = self.bin_expr(bp + 1);
+            let relational = matches!(op.as_str(), "<" | "<=" | ">" | ">=");
+            if relational && chaining {
+                lhs = match lhs {
+                    Expr::Bin(o, a, b) => Expr::Chain(a, vec![(o, *b), (op, rhs)]),
+                    Expr::Chain(a, mut links) => {
+                        links.push((op, rhs));
+                        Expr::Chain(a, links)
+                    }
+                    _ => unreachable!(),
+                };
+                continue;
+            }
+            chaining = relational;
             if op == "&&" || op == "||" {
                 lhs = Expr::Log(op == "&&", Box::new(lhs), Box::new(rhs));
             } else {
@@ -761,10 +884,15 @@ impl P {
     }
 
     fn program(&mut self, fname: &str) {
+        let mut top = Vec::new();
+        let mut has_code = false;
         while self.i < self.ts.len() {
             let ln = self.peek().ln;
             if !self.at_type() {
-                fail("top level expects a `U0/U8/...` declaration", ln);
+                // Code outside functions runs at start-up, in order.
+                top.push(self.statement(false));
+                has_code = true;
+                continue;
             }
             let b = self.type_base();
             let mut ptr = false;
@@ -787,7 +915,8 @@ impl P {
                             pptr = true;
                         }
                         let pname = self.ident();
-                        params.push((pname, if pptr { Ty::P(pb) } else { Ty::B(pb) }));
+                        let dft = if self.eat("=") { Some(self.assign_expr()) } else { None };
+                        params.push((pname, if pptr { Ty::P(pb) } else { Ty::B(pb) }, dft));
                         if !self.eat(",") {
                             break;
                         }
@@ -820,8 +949,23 @@ impl P {
                 self.want(";");
             }
         }
-        // fixup: declarations with ptr handled through decl Ty construction
-        let _ = fname;
+        for g in &mut self.globals {
+            let constant = |e: &Expr| matches!(e, Expr::Str(_)) || const_val(e).is_some();
+            if g.init.as_ref().is_some_and(|e| !constant(e)) {
+                let init = g.init.take().unwrap();
+                let target = Box::new(Expr::Id(g.name.clone()));
+                top.insert(0, St::Expr(Expr::Asg(None, target, Box::new(init))));
+            }
+        }
+        if !top.is_empty() {
+            if !has_code && self.fns.iter().any(|f| f.name == "Main") {
+                top.push(St::Ret(Some(Expr::Call("Main".into(), vec![]))));
+            }
+            self.fns.push(FnDef { name: TOP.into(), ret: B::I64, line: 1, params: vec![], body: top });
+        }
+        if self.fns.is_empty() {
+            fail(&format!("{fname}: nothing to run"), 1);
+        }
     }
 
     fn global_declarator(&mut self, name: &str, base: B, ptr: bool, line: u32) -> Global {
@@ -845,20 +989,24 @@ impl P {
 }
 
 fn bin_bp(op: &str) -> Option<u8> {
+    // TempleOS order, loosest first.
     Some(match op {
         "||" => 1,
-        "&&" => 2,
-        "|" => 3,
-        "^" => 4,
-        "&" => 5,
-        "==" | "!=" => 6,
-        "<" | "<=" | ">" | ">=" => 7,
-        "<<" | ">>" => 8,
-        "+" | "-" => 9,
+        "^^" => 2,
+        "&&" => 3,
+        "==" | "!=" => 4,
+        "<" | "<=" | ">" | ">=" => 5,
+        "+" | "-" => 6,
+        "|" => 7,
+        "^" => 8,
+        "&" => 9,
         "*" | "/" | "%" => 10,
+        "`" | "<<" | ">>" => 11,
         _ => return None,
     })
 }
+
+const TOP: &str = "$top";
 
 // ================================================================= codegen ==
 
@@ -905,6 +1053,9 @@ struct Cg {
     fixes: Vec<Fix>,
     labels: HashMap<u32, u64>,
     next_label: u32,
+    gotos: HashMap<String, u32>,
+    placed: Vec<String>,
+    case_labels: Vec<u32>,
 }
 
 fn count_ast_nodes(stmts: &[St]) -> usize {
@@ -912,7 +1063,7 @@ fn count_ast_nodes(stmts: &[St]) -> usize {
     for s in stmts {
         n += 1;
         match s {
-            St::Blk(v) => n += count_ast_nodes(v),
+            St::Blk(v) | St::Switch(_, _, _, v) => n += count_ast_nodes(v),
             St::If(_, t, e) => {
                 n += count_ast_nodes(std::slice::from_ref(t));
                 if let Some(e) = e {
@@ -991,6 +1142,9 @@ impl Cg {
             fixes: Vec::new(),
             labels: HashMap::new(),
             next_label: 1,
+            gotos: HashMap::new(),
+            placed: Vec::new(),
+            case_labels: Vec::new(),
         }
     }
 
@@ -1044,6 +1198,32 @@ impl Cg {
         self.r32(0);
         let end = self.code.len() as u32;
         self.fixes.push(Fix::Label { at, end, lbl });
+    }
+
+    fn goto_label(&mut self, name: &str) -> u32 {
+        if let Some(&l) = self.gotos.get(name) {
+            return l;
+        }
+        let l = self.lab();
+        self.gotos.insert(name.to_string(), l);
+        l
+    }
+
+    /// Truncate / extend rax to a cast's width.
+    fn narrow(&mut self, ty: Ty) {
+        match ty {
+            Ty::B(B::U8) => self.bs(&[0x0F, 0xB6, 0xC0]),
+            Ty::B(B::I8) => self.bs(&[0x48, 0x0F, 0xBE, 0xC0]),
+            Ty::B(B::U16) => self.bs(&[0x0F, 0xB7, 0xC0]),
+            Ty::B(B::I16) => self.bs(&[0x48, 0x0F, 0xBF, 0xC0]),
+            Ty::B(B::U32) => self.bs(&[0x89, 0xC0]),
+            Ty::B(B::I32) => self.bs(&[0x48, 0x63, 0xC0]),
+            _ => {}
+        }
+    }
+
+    fn unsigned(t: Ty) -> bool {
+        t.is_ptr() || t.base() == B::U64
     }
 
     fn movabs(&mut self, v: u64) {
@@ -1129,36 +1309,17 @@ impl Cg {
 
     /// mov rax ← [rbp+disp32] (sizes/sign per ty).
     fn load_local(&mut self, off: i64, ty: Ty) {
-        match load_shape(ty) {
-            1 => {
-                if ty.base().signed() {
-                    self.bs(&[0x48, 0x0F, 0xBF, 0x85]); // movsx  rax, word  — handled below for 1?
-                } else {
-                    self.bs(&[0x48, 0x0F, 0xB6, 0x85]); // movzx rax, byte [rbp+d]
-                }
-                self.r32(off as i32);
-            }
-            2 => {
-                if ty.base().signed() {
-                    self.bs(&[0x48, 0x0F, 0xBF, 0x85]); // movsx rax, word
-                } else {
-                    self.bs(&[0x66, 0x8B, 0x85]); // mov ax, [..] zero-extends
-                }
-                self.r32(off as i32);
-            }
-            4 => {
-                if ty.base().signed() {
-                    self.bs(&[0x48, 0x63, 0x85]); // movsxd rax, dword [rbp+d]
-                } else {
-                    self.bs(&[0x8B, 0x85]); // mov eax, [rbp+d] zero-extends
-                }
-                self.r32(off as i32);
-            }
-            _ => {
-                self.bs(&[0x48, 0x8B, 0x85]);
-                self.r32(off as i32);
-            }
+        let signed = ty.base().signed();
+        match (load_shape(ty), signed) {
+            (1, true) => self.bs(&[0x48, 0x0F, 0xBE, 0x85]),
+            (1, false) => self.bs(&[0x48, 0x0F, 0xB6, 0x85]),
+            (2, true) => self.bs(&[0x48, 0x0F, 0xBF, 0x85]),
+            (2, false) => self.bs(&[0x48, 0x0F, 0xB7, 0x85]),
+            (4, true) => self.bs(&[0x48, 0x63, 0x85]),
+            (4, false) => self.bs(&[0x8B, 0x85]),
+            _ => self.bs(&[0x48, 0x8B, 0x85]),
         }
+        self.r32(off as i32);
     }
 
     /// mov [rbp+disp32] ← rax.
@@ -1198,7 +1359,7 @@ impl Cg {
                 if ty.base().signed() {
                     self.bs(&[0x48, 0x0F, 0xBF, base]); // movsx rax, word
                 } else {
-                    self.bs(&[0x66, 0x8B, base]);
+                    self.bs(&[0x48, 0x0F, 0xB7, base]); // movzx rax, word
                 }
             }
             4 => {
@@ -1226,8 +1387,20 @@ impl Cg {
     }
 
     /// lhs in rcx, rhs in rax → result rax. All widths 64-bit.
-    fn apply_bin(&mut self, op: &str) {
+    fn apply_bin(&mut self, op: &str, uns: bool) {
         match op {
+            "`" => self.bs(&[
+                0x48, 0x89, 0xC2, // mov rdx, rax (exponent)
+                0xB8, 1, 0, 0, 0, // mov eax, 1
+                0x48, 0x85, 0xD2, 0x7E, 0x09, // while rdx > 0
+                0x48, 0x0F, 0xAF, 0xC1, // imul rax, rcx
+                0x48, 0xFF, 0xCA, 0xEB, 0xF2, // dec rdx; loop
+            ]),
+            "^^" => self.bs(&[
+                0x48, 0x85, 0xC9, 0x0F, 0x95, 0xC1, // cl = rcx != 0
+                0x48, 0x85, 0xC0, 0x0F, 0x95, 0xC0, // al = rax != 0
+                0x30, 0xC8, 0x48, 0x0F, 0xB6, 0xC0,
+            ]),
             "+" => self.bs(&[0x48, 0x01, 0xC8]),
             "-" => {
                 self.xchg();
@@ -1247,18 +1420,18 @@ impl Cg {
             }
             ">>" => {
                 self.xchg();
-                self.bs(&[0x48, 0xD3, 0xF8]); // sar rax, cl (signed semantics)
+                self.bs(&[0x48, 0xD3, if uns { 0xE8 } else { 0xF8 }]); // shr / sar
             }
-            "/" => {
+            "/" | "%" => {
                 self.xchg();
-                self.bs(&[0x48, 0x99]); // cqo
-                self.bs(&[0x48, 0xF7, 0xF9]); // idiv rcx
-            }
-            "%" => {
-                self.xchg();
-                self.bs(&[0x48, 0x99]);
-                self.bs(&[0x48, 0xF7, 0xF9]);
-                self.mov_rax_rdx();
+                if uns {
+                    self.bs(&[0x48, 0x31, 0xD2, 0x48, 0xF7, 0xF1]); // div rcx
+                } else {
+                    self.bs(&[0x48, 0x99, 0x48, 0xF7, 0xF9]); // cqo; idiv rcx
+                }
+                if op == "%" {
+                    self.mov_rax_rdx();
+                }
             }
             "==" | "!=" | "<" | "<=" | ">" | ">=" => {
                 self.xchg();
@@ -1266,10 +1439,10 @@ impl Cg {
                 let cc: u8 = match op {
                     "==" => 0x94,
                     "!=" => 0x95,
-                    "<" => 0x9C,
-                    "<=" => 0x9E,
-                    ">" => 0x9F,
-                    _ => 0x9D,
+                    "<" => if uns { 0x92 } else { 0x9C },
+                    "<=" => if uns { 0x96 } else { 0x9E },
+                    ">" => if uns { 0x97 } else { 0x9F },
+                    _ => if uns { 0x93 } else { 0x9D },
                 };
                 self.bs(&[0x0F, cc, 0xC0]); // setcc al
                 self.bs(&[0x48, 0x0F, 0xB6, 0xC0]); // movzx rax, al
@@ -1282,7 +1455,20 @@ impl Cg {
 
     fn ety(&self, e: &Expr) -> Ty {
         match e {
-            Expr::Lit(_) | Expr::Neg(_) | Expr::Not(_) | Expr::Inv(_) | Expr::Bin(..) | Expr::Log(..) => Ty::B(B::I64),
+            Expr::Lit(_) | Expr::Not(_) | Expr::Log(..) | Expr::Chain(..) | Expr::Skip => Ty::B(B::I64),
+            Expr::Neg(x) | Expr::Inv(x) => self.ety(x),
+            Expr::Addr(x) => Ty::P(self.ety(x).base()),
+            Expr::Bin(op, l, r) => {
+                let (a, b) = (self.ety(l), self.ety(r));
+                match op.as_str() {
+                    "==" | "!=" | "<" | "<=" | ">" | ">=" | "^^" => Ty::B(B::I64),
+                    "-" if a.is_ptr() && b.is_ptr() => Ty::B(B::I64),
+                    "+" | "-" if a.is_ptr() => a,
+                    "+" if b.is_ptr() => b,
+                    _ if Self::unsigned(a) || Self::unsigned(b) => Ty::B(B::U64),
+                    _ => Ty::B(B::I64),
+                }
+            }
             Expr::Str(_) => Ty::P(B::U8),
             Expr::Cast(t, _) => *t,
             Expr::Id(name) => {
@@ -1361,20 +1547,27 @@ impl Cg {
             )
         });
 
+        let args: Vec<Expr> = if let Res::Fn(fi) = res {
+            let params = &self.fns[fi].params;
+            if args.len() > params.len() {
+                fail(&format!("`{name}` takes {} args, got {}", params.len(), args.len()), self.line);
+            }
+            (0..params.len())
+                .map(|k| match args.get(k) {
+                    Some(a) if !matches!(a, Expr::Skip) => a.clone(),
+                    _ => params[k].2.clone().unwrap_or_else(|| {
+                        fail(&format!("`{name}`: missing argument {}", k + 1), self.line)
+                    }),
+                })
+                .collect()
+        } else {
+            args.to_vec()
+        };
         let n = args.len();
         if n > 6 {
             fail(&format!("`{name}` takes at most 6 args"), self.line);
         }
-        if let Res::Fn(fi) = res {
-            if self.fns[fi].params.len() != n {
-                fail(
-                    &format!("`{name}` takes {} args, got {}", self.fns[fi].params.len(), n),
-                    self.line,
-                );
-            }
-        }
-
-        for a in args {
+        for a in &args {
             self.eval(a);
             self.push_rax();
         }
@@ -1448,7 +1641,7 @@ impl Cg {
                 St::Decl(d) => {
                     self.slot_alloc(&d.name, d.ty, d.elems);
                 }
-                St::Blk(v) => self.collect_locals(v),
+                St::Blk(v) | St::Switch(_, _, _, v) => self.collect_locals(v),
                 St::If(_, t, e) => {
                     self.collect_locals(std::slice::from_ref(t));
                     if let Some(e) = e {
@@ -1485,7 +1678,7 @@ impl Cg {
 
         // Slot all locals first so the frame size is fixed before emitting.
         self.collect_locals(&f.body);
-        for (pname, pty) in &f.params {
+        for (pname, pty, _) in &f.params {
             self.slot_alloc(pname, *pty, 0);
         }
         let slots = ((self.slot_next.abs() as u64) + 15) & !15;
@@ -1529,7 +1722,7 @@ impl Cg {
             self.bs(&[0xF3, 0xAA]); // rep stosb
         }
         // copy params from the save area into their zeroed slots
-        for (k, (pname, _)) in f.params.iter().enumerate() {
+        for (k, (pname, _, _)) in f.params.iter().enumerate() {
             let Some(off) = self.lmap.get(pname).map(|s| s.off) else {
                 fail(&format!("param slot missing: {pname}"), f.line);
             };
@@ -1540,9 +1733,14 @@ impl Cg {
             self.r32(off as i32);
         }
 
+        self.gotos.clear();
+        self.placed.clear();
         // body
         for s in &f.body {
             self.emit_stmt(s, None, None);
+        }
+        if let Some(name) = self.gotos.keys().find(|k| !self.placed.contains(k)) {
+            fail(&format!("goto to missing label `{name}`"), f.line);
         }
         // implicit return
         self.bs(&[0x48, 0x31, 0xC0]); // xor rax, rax
@@ -1625,6 +1823,43 @@ impl Cg {
                 let t = brk.unwrap_or_else(|| fail("break outside loop", self.line));
                 self.jmp32(t);
             }
+            St::Goto(name) => {
+                let l = self.goto_label(name);
+                self.jmp32(l);
+            }
+            St::Label(name) => {
+                if self.placed.contains(name) {
+                    fail(&format!("duplicate label `{name}`"), self.line);
+                }
+                let l = self.goto_label(name);
+                self.le(l);
+                self.placed.push(name.clone());
+            }
+            St::Case(k) => {
+                let l = self.case_labels[*k];
+                self.le(l);
+            }
+            St::Switch(var, cases, default, body) => {
+                let count = cases.len() + default.is_some() as usize;
+                let labels: Vec<u32> = (0..count).map(|_| self.lab()).collect();
+                let end = self.lab();
+                let value = Box::new(Expr::Id(var.clone()));
+                for &(lo, hi, k) in cases {
+                    let cmp = |op: &str, v: i64| {
+                        Box::new(Expr::Bin(op.into(), value.clone(), Box::new(Expr::Lit(v as u64))))
+                    };
+                    self.eval(&Expr::Log(true, cmp(">=", lo), cmp("<=", hi)));
+                    self.test_rax();
+                    self.jcc32(0x5, labels[k]);
+                }
+                self.jmp32(default.map_or(end, |k| labels[k]));
+                let outer = std::mem::replace(&mut self.case_labels, labels);
+                for x in body {
+                    self.emit_stmt(x, Some(end), cnt);
+                }
+                self.case_labels = outer;
+                self.le(end);
+            }
             St::Cont => {
                 let t = cnt.unwrap_or_else(|| fail("continue outside loop", self.line));
                 self.jmp32(t);
@@ -1696,7 +1931,54 @@ impl Cg {
                 let name = n.clone();
                 self.emit_call(&name, args);
             }
-            Expr::Cast(_, x) => self.eval(x),
+            Expr::Cast(t, x) => {
+                self.eval(x);
+                self.narrow(*t);
+            }
+            Expr::Skip => fail("omitted arguments only work on functions with defaults", self.line),
+            Expr::Addr(x) => match x.as_ref() {
+                Expr::Id(name) => {
+                    if let Some(off) = self.lmap.get(name).map(|s| s.off) {
+                        self.lea_local(off);
+                    } else if let Some(&g) = self.gmap.get(name) {
+                        self.movabs_g(g);
+                    } else {
+                        fail(&format!("cannot take the address of `{name}`"), self.line);
+                    }
+                }
+                Expr::Deref(p) => self.eval(p),
+                Expr::Index(a, i) => {
+                    let at = self.ety(a);
+                    if !at.is_ptr() {
+                        fail("cannot index a non-pointer", self.line);
+                    }
+                    self.eval(&Expr::Bin("+".into(), a.clone(), i.clone()));
+                }
+                _ => fail("cannot take the address of this expression", self.line),
+            },
+            Expr::Chain(first, links) => {
+                let (no, end) = (self.lab(), self.lab());
+                let mut lt = self.ety(first);
+                self.eval(first);
+                self.push_rax();
+                for (op, x) in links {
+                    let rt = self.ety(x);
+                    self.eval(x);
+                    self.pop_rcx(); // previous operand
+                    self.push_rax(); // evaluated once, reused by the next link
+                    self.apply_bin(op, Self::unsigned(lt) || Self::unsigned(rt));
+                    self.test_rax();
+                    self.jcc32(0x4, no);
+                    lt = rt;
+                }
+                self.pop_rcx();
+                self.movabs(1);
+                self.jmp32(end);
+                self.le(no);
+                self.b(0x59); // pop rcx (same slot as above, other path)
+                self.movabs(0);
+                self.le(end);
+            }
             Expr::Neg(x) => {
                 if let Expr::Lit(v) = x.as_ref() {
                     self.movabs((*v as i64).wrapping_neg() as u64);
@@ -1755,7 +2037,15 @@ impl Cg {
                 let lt = self.ety(l);
                 let rt = self.ety(r);
                 let op = op.clone();
-                if lt.is_ptr() && (op == "+" || op == "-") {
+                if lt.is_ptr() && rt.is_ptr() && op == "-" {
+                    self.eval(l);
+                    self.push_rax();
+                    self.eval(r);
+                    self.pop_rcx();
+                    self.apply_bin("-", false);
+                    let shift = lt.base().size().trailing_zeros() as u8;
+                    self.bs(&[0x48, 0xC1, 0xF8, shift]); // sar rax, log2(size)
+                } else if lt.is_ptr() && (op == "+" || op == "-") {
                     // ptr +- int
                     self.eval(l);
                     self.push_rax();
@@ -1785,7 +2075,12 @@ impl Cg {
                     self.push_rax();
                     self.eval(r);
                     self.pop_rcx();
-                    self.apply_bin(&op);
+                    let uns = if op == ">>" {
+                        Self::unsigned(lt)
+                    } else {
+                        Self::unsigned(lt) || Self::unsigned(rt)
+                    };
+                    self.apply_bin(&op, uns);
                 }
             }
             Expr::Log(is_and, l, r) => {
@@ -1859,9 +2154,12 @@ impl Cg {
                             self.load_local(off, ty);
                             self.push_rax();
                             self.eval(r);
+                            let comp = &o[..o.len() - 1];
+                            if ty.is_ptr() && (comp == "+" || comp == "-") {
+                                self.scale_rax(ty.base().size());
+                            }
                             self.pop_rcx();
-                            let comp = o.trim_end_matches('=').to_string();
-                            self.apply_bin(&comp);
+                            self.apply_bin(comp, Self::unsigned(ty));
                             self.store_local(off, ty);
                         }
                     }
@@ -1886,8 +2184,11 @@ impl Cg {
                             self.load_ptr(1, ty); // old value → rax
                             self.push_rax(); // old
                             self.eval(r);
+                            if ty.is_ptr() && (comp_op == "+=" || comp_op == "-=") {
+                                self.scale_rax(ty.base().size());
+                            }
                             self.pop_rcx(); // old (lhs)
-                            self.apply_bin(comp_op.trim_end_matches('='));
+                            self.apply_bin(&comp_op[..comp_op.len() - 1], Self::unsigned(ty));
                             self.pop_rcx(); // addr
                             self.store_ptr(1, ty);
                         }
@@ -1914,7 +2215,7 @@ impl Cg {
                         self.push_rax(); // old
                         self.eval(r);
                         self.pop_rcx(); // old (lhs)
-                        self.apply_bin(comp_op.trim_end_matches('='));
+                        self.apply_bin(&comp_op[..comp_op.len() - 1], elem == B::U64);
                         self.pop_rcx(); // addr
                         self.store_ptr(1, Ty::B(elem));
                     }
@@ -1942,7 +2243,7 @@ impl Cg {
                         self.push_rax(); // old
                         self.eval(r);
                         self.pop_rcx(); // old (lhs)
-                        self.apply_bin(comp_op.trim_end_matches('='));
+                        self.apply_bin(&comp_op[..comp_op.len() - 1], elem == B::U64);
                         self.pop_rcx(); // addr
                         self.store_ptr(1, Ty::B(elem));
                     }
@@ -2140,7 +2441,8 @@ fn finalize(mut cg: Cg) -> Vec<u8> {
     // --- blob ---
     let entry_idx = cg
         .fmap
-        .get("Main")
+        .get(TOP)
+        .or_else(|| cg.fmap.get("Main"))
         .copied()
         .unwrap_or_else(|| {
             cg.fns
