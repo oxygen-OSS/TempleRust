@@ -3,9 +3,9 @@
 ## A Technical Assessment of a TempleOS-Inspired Operating System Prototype
 
 **Repository:** `https://github.com/oxygen-OSS/TempleRust`  
-**Commit analyzed:** `c428ebe` (HEAD of `main`, with uncommitted working-tree changes)  
-**Kernel size:** 363,314 bytes (710 sectors)  
-**Disk image:** `build/temple-rust.img` (365,568 bytes)  
+**Commit analyzed:** `0d69fa5` (HEAD of `main`)  
+**Kernel size:** 363,008 bytes (709 sectors)  
+**Disk image:** `build/temple-rust.img` (365,056 bytes)  
 **Toolchain:** `rustc` (host target), `gcc`, `ld.lld`, `python3`  
 **Date:** December 2026
 
@@ -15,7 +15,7 @@
 
 TempleRust is a freestanding, TempleOS-inspired operating system prototype written entirely in Rust with zero external dependencies. It boots from a hand-written BIOS/MBR bootloader through a two-stage loader into 64-bit long mode, executing in ring 0 within a single address space. The system provides a DolDoc hypertext document engine, a HolyC-style REPL with command history, a **pixel-based compositing window manager with movable and resizable application windows**, a PC speaker audio subsystem with music macro playback, an in-memory RedSea-style virtual filesystem, and an ahead-of-time compiled HolyC subset (`hcc`) whose flat `HC01` blobs run directly in ring 0.
 
-This report evaluates TempleRust's suitability for **daily driving** — defined as routine, productive, personal computing use (document editing, file management, software development, media consumption, networking, multitasking, and system administration). Based on a complete source-code audit of 27 kernel modules (~7,400 lines), two bootloader stages, the host-side AOT compiler, and two host-side validation tools, TempleRust is **not ready for daily driving**. It is a functional, architecturally consistent, and technically interesting hobby operating system, but it lacks networking, persistent multi-user storage, memory protection, preemptive scheduling, a security model, modern hardware support, and a usable application ecosystem beyond its own demo apps and shell builtins.
+This report evaluates TempleRust's suitability for **daily driving** — defined as routine, productive, personal computing use (document editing, file management, software development, media consumption, networking, multitasking, and system administration). Based on a complete source-code audit of 21 kernel modules (~8,900 lines of Rust plus ~465 lines of bootloader assembly), two bootloader stages, the host-side AOT compiler, and two host-side validation tools, TempleRust is **not ready for daily driving**. It is a functional, architecturally consistent, and technically interesting hobby operating system, but it lacks networking, persistent multi-user storage, memory protection, preemptive scheduling, a security model, modern hardware support, and a usable application ecosystem beyond its own demo apps and shell builtins.
 
 **Since the previous audit, the desktop architecture was rewritten from a fixed cell-based pipeline to a pixel-based compositor with double buffering, window resizing, and dynamic terminal geometry.** This makes the system meaningfully more pleasant to use interactively, but it does not touch the hard daily-driving blockers (no networking, no persistent storage, no security model, no preemptive multitasking, no USB/SATA/NVMe drivers).
 
@@ -68,7 +68,7 @@ There is **no preemptive scheduler**, **no processes**, and **no threads**. The 
 
 Applications that block (e.g. `HC_WaitKey`, `snake()`, `demo_life()`, `demo_lines()`) block the entire system. There is no way to run two long-running computations concurrently.
 
-Within those limits, cooperative multitasking is genuinely usable: multiple WM windows (Terminal, Calculator, File Manager, System Monitor) are live and redrawn every frame, can be arranged by dragging and resizing, and switching focus between them is immediate — you can keep a terminal, calculator, and system monitor open at the same time. Multiple WM windows (Terminal, Calculator, File Manager, System Monitor) can be open and redrawn simultaneously, but they are cooperatively scheduled within the single compositor frame.
+Within those limits, cooperative multitasking is genuinely usable: multiple WM windows (Terminal, Calculator, File Manager, System Monitor) are live and redrawn every frame, can be arranged by dragging and resizing, and switching focus between them is immediate — you can keep a terminal, calculator, and system monitor open at the same time.
 
 ### 2.4 Security Model
 
@@ -370,7 +370,7 @@ For a user seeking a daily-driver operating system, TempleRust is not a candidat
 | `src/font.rs` | ~264 | CP437 256-glyph font data |
 | `boot/boot.S` | 54 | Stage 1 MBR |
 | `boot/stage2.S` | 411 | Stage 2 VBE loader, long mode entry |
-| `hcc/src/main.rs` | ~1,200 | Host-side AOT HolyC compiler |
+| `hcc/src/main.rs` | ~2,286 | Host-side AOT HolyC compiler |
 | `tools/blobhost.rs` | 433 | Host blob runner for testing |
 | `tools/mkfont.rs` | 77 | Host font extractor |
 | `build.sh` | 135 | Two-pass build pipeline |
