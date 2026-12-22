@@ -1,7 +1,6 @@
 //! Polling PS/2 mouse driver with TempleOS-style arrow cursor rendering.
 
 use crate::fb;
-use crate::term;
 
 #[derive(Clone, Copy, Debug)]
 pub struct MouseEvent {
@@ -158,26 +157,6 @@ pub fn get_pos() -> (usize, usize) {
     unsafe {
         let m = &*core::ptr::addr_of!(MOUSE);
         (m.x.max(0) as usize, m.y.max(0) as usize)
-    }
-}
-
-#[allow(dead_code)]
-pub fn erase_cursor(px: usize, py: usize) {
-    let cw = fb::cell_w().max(1);
-    let ch = fb::cell_h().max(1);
-    let c0 = px / cw;
-    let c1 = ((px + CURSOR_W).min(fb::width().saturating_sub(1))) / cw;
-    let r0 = py / ch;
-    let r1 = ((py + CURSOR_H).min(fb::height().saturating_sub(1))) / ch;
-
-    for r in r0..=r1 {
-        for c in c0..=c1 {
-            if c < term::COLS && r < term::ROWS {
-                unsafe {
-                    term::draw_cell(c, r);
-                }
-            }
-        }
     }
 }
 

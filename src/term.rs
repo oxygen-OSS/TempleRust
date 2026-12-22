@@ -1,12 +1,28 @@
-//! Shared cell renderer for the WM desktop, app windows, and fullscreen tools.
+//! Shared text console renderer for fullscreen tools/demos and the Terminal
+//! window backend. Fullscreen output uses a dynamically sized character grid
+//! derived from the framebuffer pixel size; WM windows use pixel surfaces and
+//! route text through the Terminal console backend while `begin_console` is
+//! active.
 
 use core::cell::UnsafeCell;
 use core::fmt;
 
 use crate::fb;
+use crate::terminal;
 
-pub const COLS: usize = 80;
-pub const ROWS: usize = 30;
+/// Backing buffer ceiling for the fullscreen text grid.
+pub const MAX_COLS: usize = 128;
+pub const MAX_ROWS: usize = 48;
+
+#[inline]
+pub fn cols() -> usize {
+    (fb::width() / fb::font_w().max(1)).clamp(1, MAX_COLS)
+}
+
+#[inline]
+pub fn rows() -> usize {
+    (fb::height() / fb::font_h().max(1)).clamp(1, MAX_ROWS)
+}
 
 // Standard TempleOS 16-color palette indices
 pub const BLACK: u8 = 0;
@@ -28,13 +44,9 @@ pub const WHITE: u8 = 15;
 
 // --- frame pacing & measured FPS ---------------------------------------------
 
-/// Frame-rate limit of the OS main loop. Default: 60 FPS (was an unplanned
-/// spin-wait before). Runtime-changeable with the `Fps(n);` command.
+/// Frame-rate limit of the OS main loop. Default: 60 FPS.
 static mut FPS_CAP: u64 = 60;
-/// FPS measurement: sliding window of recent frame stamps. Reporting raw
-/// per-frame TSC deltas spikes to absurd values whenever input wakes the
-/// wait early, so the displayed number is "frames completed in the last
-/// second", exactly what a frame meter means.
+/// FPS measurement: sliding window of recent frame stamps.
 static mut FRAME_TS: [u64; 128] = [0; 128];
 static mut FRAME_N: usize = 0;
 static mut FRAME_P: usize = 0;
@@ -61,7 +73,6 @@ pub fn fps() -> u64 {
     unsafe {
         let n = *core::ptr::addr_of!(FRAME_N);
         if n == 0 {
-            // never measured yet: don't display 0 during the first second
             return fps_cap();
         }
         let arr = core::ptr::addr_of!(FRAME_TS) as *const [u64; 128];
@@ -90,8 +101,6 @@ pub fn set_fps_cap(n: u64) {
     let cap = n.clamp(1, 120);
     unsafe {
         core::ptr::addr_of_mut!(FPS_CAP).write(cap);
-        // re-measure from a clean slate so the meter doesn't take ~seconds
-        // to converge onto the new rate
         core::ptr::addr_of_mut!(FRAME_TS).write([0; 128]);
         core::ptr::addr_of_mut!(FRAME_N).write(0);
         core::ptr::addr_of_mut!(FRAME_P).write(0);
@@ -99,21 +108,9 @@ pub fn set_fps_cap(n: u64) {
     }
 }
 
-/// One frame of the OS main loop: idles until the next frame slot so the loop
-/// runs at `FPS_CAP` overall, then stamps the frame for the FPS meter. The
-/// CPU sleeps (`hlt`) in between, woken by the PIT deadline shot, an input
-/// packet, or a freshly queued key; the OS runs with interrupts enabled, so
-/// this costs no CPU while idle.
-///
-/// Mouse traffic does NOT cut the wait short: it is coalesced per frame by
-/// the driver, and letting continuous packet streams break pacing would turn
-/// the main loop into a spin lock at packet rate. Keys do — keystrokes are
-/// far rarer and users expect them immediately.
 static mut FRAME_BUSY: u32 = 100;
 
 /// Percentage of the last paced frame spent doing work instead of sleeping.
-/// ~0 = the loop idles in `hlt`; 100 = it runs flat out (input flood, busy
-/// app). Shown by SysMon.
 pub fn frame_busy() -> u64 {
     unsafe { *core::ptr::addr_of!(FRAME_BUSY) as u64 }
 }
@@ -135,12 +132,9 @@ pub fn frame_wait() {
         let waited = crate::shell::now().wrapping_sub(t_wake0);
         let t = crate::shell::now();
         let dt_total = t.wrapping_sub(t0);
-        // only stamp meaningful frames; skip giant gaps (time spent inside
-        // apps that have their own loops) entirely
         if t0 != 0 && dt_total > 0 && dt_total < tsc_pm * 2000 {
             record_frame(t);
         }
-        // loop-load metric from frames where we actually got to sleep
         if waited > 0 && dt_total > 0 && dt_total < tsc_pm * 2000 {
             let busy = ((dt_total - waited) * 100 / dt_total) as u32;
             core::ptr::addr_of_mut!(FRAME_BUSY).write(busy.min(100));
@@ -150,8 +144,7 @@ pub fn frame_wait() {
 }
 
 /// Idle from now until `remaining` TSC ticks have passed (`hlt`-based) or a
-/// *keystroke* is queued. The interrupt module performs the queue check and
-/// PIT arm atomically with respect to IRQ delivery.
+/// keystroke is queued.
 fn wait_early_released(remaining_start: u64) {
     if remaining_start == 0 {
         return;
@@ -160,21 +153,29 @@ fn wait_early_released(remaining_start: u64) {
     let t0 = unsafe { *core::ptr::addr_of!(LAST_FRAME) };
     let mut remaining = remaining_start;
     while remaining > 0 {
-        // remaining TSC ticks -> PIT ticks; slices capped at 65535
         let pit_ticks = (remaining * crate::int::PIT_HZ / (tsc_pm * 1000)).min(65535) as u16;
         if pit_ticks > 2 {
             if !crate::int::pit_wait(pit_ticks) {
-                return; // input was already queued when IF was cleared
+                return;
             }
         }
         let elapsed = crate::shell::now().wrapping_sub(t0);
         remaining = remaining_start.saturating_sub(elapsed);
     }
 }
-// Layout rows reserved by temporary fullscreen tools (editor and demos).
+
+// Layout rows reserved by temporary fullscreen tools (demos).
 pub const APP_CONTENT_TOP: usize = 2;
-pub const APP_CONTENT_BOTTOM: usize = ROWS - 2;
-pub const APP_STATUS_ROW: usize = ROWS - 1;
+
+#[inline]
+pub fn app_content_bottom() -> usize {
+    rows().saturating_sub(2)
+}
+
+#[inline]
+pub fn app_status_row() -> usize {
+    rows().saturating_sub(1)
+}
 
 #[derive(Clone, Copy)]
 pub struct Cell {
@@ -190,7 +191,7 @@ const EMPTY_CELL: Cell = Cell {
 };
 
 struct Screen {
-    cells: [[Cell; COLS]; ROWS],
+    cells: [[Cell; MAX_COLS]; MAX_ROWS],
     x: usize,
     y: usize,
     fg: u8,
@@ -202,74 +203,8 @@ struct Screen {
 struct SyncCell<T>(UnsafeCell<T>);
 unsafe impl<T> Sync for SyncCell<T> {}
 
-// --- window-target mode (used by the WM's per-window cell buffers) -----------
-// When active, put_at_colored writes into a private cell buffer instead of
-// the screen grid, and does not touch the framebuffer. The WM composites
-// buffers onto the screen itself (term::blit_cells).
-static mut TGT: *mut Cell = core::ptr::null_mut();
-static mut TGT_W: usize = 0;
-static mut TGT_H: usize = 0;
-static mut TGT_CX: usize = 0;
-static mut TGT_CY: usize = 0;
-static mut TGT_FG: u8 = WHITE;
-static mut TGT_BG: u8 = BLACK;
-pub fn begin_target(buf: *mut Cell, w: usize, h: usize) {
-    unsafe {
-        core::ptr::addr_of_mut!(TGT).write(buf);
-        core::ptr::addr_of_mut!(TGT_W).write(w);
-        core::ptr::addr_of_mut!(TGT_H).write(h);
-        // default: continue at top-left with theme colors; caller can override
-        core::ptr::addr_of_mut!(TGT_CX).write(0);
-        core::ptr::addr_of_mut!(TGT_CY).write(0);
-        core::ptr::addr_of_mut!(TGT_FG).write(theme_fg());
-        core::ptr::addr_of_mut!(TGT_BG).write(theme_bg());
-    }
-}
-
-pub fn end_target() {
-    unsafe {
-        core::ptr::addr_of_mut!(TGT).write(core::ptr::null_mut());
-    }
-}
-
-pub fn in_target() -> bool {
-    unsafe { !core::ptr::addr_of!(TGT).read().is_null() }
-}
-
-pub fn tgt_cursor() -> (usize, usize) {
-    unsafe {
-        (
-            *core::ptr::addr_of!(TGT_CX),
-            *core::ptr::addr_of!(TGT_CY),
-        )
-    }
-}
-
-pub fn set_tgt_cursor(x: usize, y: usize) {
-    unsafe {
-        core::ptr::addr_of_mut!(TGT_CX).write(x);
-        core::ptr::addr_of_mut!(TGT_CY).write(y);
-    }
-}
-
-pub fn set_tgt_colors(fg: u8, bg: u8) {
-    unsafe {
-        core::ptr::addr_of_mut!(TGT_FG).write(fg);
-        core::ptr::addr_of_mut!(TGT_BG).write(bg);
-    }
-}
-
-static mut DESK: [[Cell; COLS]; ROWS] = [[EMPTY_CELL; COLS]; ROWS];
-
-/// Snapshot current screen as the desktop background (call when desktop is clean).
-pub fn snapshot_desktop() {
-    unsafe {
-        core::ptr::addr_of_mut!(DESK).write((*s()).cells);
-    }
-}
-
 static SCREEN: SyncCell<Screen> = SyncCell(UnsafeCell::new(Screen {
-    cells: [[EMPTY_CELL; COLS]; ROWS],
+    cells: [[EMPTY_CELL; MAX_COLS]; MAX_ROWS],
     x: 0,
     y: 0,
     fg: LIGHT_GRAY,
@@ -280,6 +215,36 @@ static SCREEN: SyncCell<Screen> = SyncCell(UnsafeCell::new(Screen {
 
 fn s() -> *mut Screen {
     SCREEN.0.get()
+}
+
+// --- Terminal-window console routing -----------------------------------------
+
+static mut CONSOLE_ON: bool = false;
+
+pub fn begin_console() {
+    unsafe {
+        core::ptr::addr_of_mut!(CONSOLE_ON).write(true);
+    }
+}
+
+pub fn end_console() {
+    unsafe {
+        core::ptr::addr_of_mut!(CONSOLE_ON).write(false);
+    }
+}
+
+pub fn in_console() -> bool {
+    unsafe { core::ptr::addr_of!(CONSOLE_ON).read() }
+}
+
+/// Active text-grid width: Terminal console columns while routed there,
+/// otherwise fullscreen console columns.
+pub fn active_cols() -> usize {
+    if in_console() {
+        terminal::con_cols()
+    } else {
+        cols()
+    }
 }
 
 pub fn theme_fg() -> u8 {
@@ -339,43 +304,42 @@ pub fn logical_cpus() -> u32 {
 pub unsafe fn draw_cell(x: usize, y: usize) {
     let p = s();
     let cell = (*p).cells[y][x];
-    let cw = fb::cell_w();
-    let ch = fb::cell_h();
-    fb::fill_rect(x * cw, y * ch, cw, ch, cell.bg);
+    let fw = fb::font_w();
+    let fh = fb::font_h();
+    fb::fill_rect(x * fw, y * fh, fw, fh, cell.bg);
     if cell.ch != b' ' {
-        fb::draw_glyph(x, y, cell.ch, cell.fg);
+        fb::draw_glyph_px(x * fw, y * fh, cell.ch, cell.fg);
     }
 }
 
 pub fn put_at_colored(x: usize, y: usize, ch: u8, fg: u8, bg: u8) {
-    unsafe {
-        let t = core::ptr::addr_of!(TGT).read();
-        if !t.is_null() {
-            // window-buffer mode: no immediate framebuffer rendering
-            let (w, h) = (
-                core::ptr::addr_of!(TGT_W).read(),
-                core::ptr::addr_of!(TGT_H).read(),
-            );
-            if x < w && y < h {
-                *t.add(y * w + x) = Cell { ch, fg, bg };
-            }
-            return;
-        }
+    if in_console() {
+        terminal::con_put_at(x, y, ch, fg, bg);
+        return;
     }
-    if x >= COLS || y >= ROWS {
+    if x >= cols() || y >= rows() {
         return;
     }
     unsafe {
         (*s()).cells[y][x] = Cell { ch, fg, bg };
         draw_cell(x, y);
-        
     }
 }
 
 #[allow(dead_code)]
 pub fn put_at(x: usize, y: usize, ch: u8, fg: u8) {
-    let bg = unsafe { (*s()).cells[y][x].bg };
-    put_at_colored(x, y, ch, fg, bg);
+    if in_console() {
+        let bg = terminal::con_colors().1;
+        terminal::con_put_at(x, y, ch, fg, bg);
+        return;
+    }
+    unsafe {
+        if x >= cols() || y >= rows() {
+            return;
+        }
+        let bg = (*s()).cells[y][x].bg;
+        put_at_colored(x, y, ch, fg, bg);
+    }
 }
 
 pub fn draw_text_at_colored(x: usize, y: usize, text: &str, fg: u8, bg: u8) {
@@ -392,10 +356,12 @@ pub fn draw_text_at(x: usize, y: usize, text: &str, fg: u8) {
 }
 
 pub fn init() {
+    let r = rows();
+    let c = cols();
     unsafe {
         let p = s();
-        for y in 0..ROWS {
-            for x in 0..COLS {
+        for y in 0..r {
+            for x in 0..c {
                 (*p).cells[y][x] = EMPTY_CELL;
             }
         }
@@ -410,54 +376,50 @@ pub fn init() {
 }
 
 pub fn repaint() {
+    if in_console() {
+        terminal::mark_dirty();
+        return;
+    }
+    let r = rows();
+    let c = cols();
     unsafe {
-        for y in 0..ROWS {
-            for x in 0..COLS {
+        for y in 0..r {
+            for x in 0..c {
                 draw_cell(x, y);
             }
         }
     }
 }
 
-/// Composite a window cell buffer onto the screen at (dx,dy) and render the
-/// covered cells. Off-screen cells are clipped.
-
 pub fn set_fg(fg: u8) {
-    unsafe {
-        if in_target() {
-            core::ptr::addr_of_mut!(TGT_FG).write(fg);
-        } else {
+    if in_console() {
+        terminal::con_set_fg(fg);
+    } else {
+        unsafe {
             (*s()).fg = fg;
         }
     }
 }
 
 pub fn set_bg(bg: u8) {
-    unsafe {
-        if in_target() {
-            core::ptr::addr_of_mut!(TGT_BG).write(bg);
-        } else {
+    if in_console() {
+        terminal::con_set_bg(bg);
+    } else {
+        unsafe {
             (*s()).bg = bg;
         }
     }
 }
 
 pub fn newline() {
+    if in_console() {
+        terminal::con_newline();
+        return;
+    }
     unsafe {
-        if in_target() {
-            let h = *core::ptr::addr_of!(TGT_H);
-            core::ptr::addr_of_mut!(TGT_CX).write(0);
-            let cy = *core::ptr::addr_of!(TGT_CY);
-            if cy + 1 >= h {
-                tgt_scroll();
-            } else {
-                core::ptr::addr_of_mut!(TGT_CY).write(cy + 1);
-            }
-            return;
-        }
         let p = s();
         (*p).x = 0;
-        if (*p).y >= ROWS - 1 {
+        if (*p).y >= rows().saturating_sub(1) {
             scroll();
         } else {
             (*p).y += 1;
@@ -465,74 +427,43 @@ pub fn newline() {
     }
 }
 
-unsafe fn tgt_scroll() {
-    let t = core::ptr::addr_of!(TGT).read();
-    let (w, h) = (
-        *core::ptr::addr_of!(TGT_W),
-        *core::ptr::addr_of!(TGT_H),
-    );
-    let fg = *core::ptr::addr_of!(TGT_FG);
-    let bg = *core::ptr::addr_of!(TGT_BG);
-    if w == 0 || h == 0 {
+pub fn scroll() {
+    if in_console() {
+        terminal::con_scroll();
         return;
     }
-    if t == crate::terminal::win_target_buffer() && w == crate::terminal::win_size().0 && h == crate::terminal::win_size().1 {
-        crate::terminal::capture_scrolled_line(t);
-    }
-    for y in 0..h.saturating_sub(1) {
-        for x in 0..w {
-            *t.add(y * w + x) = *t.add((y + 1) * w + x);
-        }
-    }
-    let last = h - 1;
-    for x in 0..w {
-        *t.add(last * w + x) = Cell { ch: b' ', fg, bg };
-    }
-    core::ptr::addr_of_mut!(TGT_CY).write(last);
-    core::ptr::addr_of_mut!(TGT_CX).write(0);
-}
-
-pub fn scroll() {
     unsafe {
-        if in_target() {
-            tgt_scroll();
-            return;
-        }
         let p = s();
         let def_bg = (*p).bg;
         let def_fg = (*p).fg;
-        for y in 0..ROWS.saturating_sub(1) {
-            for x in 0..COLS {
+        let r = rows();
+        let c = cols();
+        for y in 0..r.saturating_sub(1) {
+            for x in 0..c {
                 (*p).cells[y][x] = (*p).cells[y + 1][x];
             }
         }
-        for x in 0..COLS {
-            (*p).cells[ROWS - 1][x] = Cell { ch: b' ', fg: def_fg, bg: def_bg };
+        let last = r.saturating_sub(1);
+        for x in 0..c {
+            (*p).cells[last][x] = Cell {
+                ch: b' ',
+                fg: def_fg,
+                bg: def_bg,
+            };
         }
-        (*p).y = ROWS - 1;
+        (*p).y = last;
         (*p).x = 0;
     }
     repaint();
 }
 
 pub fn backspace() {
+    if in_console() {
+        let (fg, bg) = terminal::con_colors();
+        terminal::con_backspace(fg, bg);
+        return;
+    }
     unsafe {
-        if in_target() {
-            let cx = *core::ptr::addr_of!(TGT_CX);
-            if cx > 0 {
-                let nx = cx - 1;
-                core::ptr::addr_of_mut!(TGT_CX).write(nx);
-                let t = core::ptr::addr_of!(TGT).read();
-                let w = *core::ptr::addr_of!(TGT_W);
-                let cy = *core::ptr::addr_of!(TGT_CY);
-                let fg = *core::ptr::addr_of!(TGT_FG);
-                let bg = *core::ptr::addr_of!(TGT_BG);
-                if w > 0 {
-                    *t.add(cy * w + nx) = Cell { ch: b' ', fg, bg };
-                }
-            }
-            return;
-        }
         let p = s();
         if (*p).x > 0 {
             (*p).x -= 1;
@@ -547,72 +478,41 @@ pub fn backspace() {
 }
 
 pub fn put_char_colored(c: u8, fg: u8, bg: u8) {
-    unsafe {
-        if in_target() {
-            core::ptr::addr_of_mut!(TGT_FG).write(fg);
-            core::ptr::addr_of_mut!(TGT_BG).write(bg);
-            let w = *core::ptr::addr_of!(TGT_W);
-            let h = *core::ptr::addr_of!(TGT_H);
-            if w == 0 || h == 0 {
+    if in_console() {
+        terminal::con_put_char_colored(c, fg, bg);
+        return;
+    }
+    match c {
+        b'\n' => newline(),
+        b'\r' => unsafe {
+            (*s()).x = 0;
+        },
+        b'\t' => {
+            for _ in 0..4 {
+                put_char_colored(b' ', fg, bg);
+            }
+        }
+        8 => backspace(),
+        _ => unsafe {
+            let p = s();
+            if (*p).y >= rows() || (*p).x >= cols() {
                 return;
             }
-            match c {
-                b'\n' => newline(),
-                b'\r' => core::ptr::addr_of_mut!(TGT_CX).write(0),
-                b'\t' => {
-                    for _ in 0..4 {
-                        put_char_colored(b' ', fg, bg);
-                    }
-                }
-                8 => backspace(),
-                _ => {
-                    let cx = *core::ptr::addr_of!(TGT_CX);
-                    let cy = *core::ptr::addr_of!(TGT_CY);
-                    let t = core::ptr::addr_of!(TGT).read();
-                    *t.add(cy * w + cx) = Cell { ch: c, fg, bg };
-                    let nx = cx + 1;
-                    if nx >= w {
-                        newline();
-                    } else {
-                        core::ptr::addr_of_mut!(TGT_CX).write(nx);
-                    }
-                }
+            (*p).cells[(*p).y][(*p).x] = Cell { ch: c, fg, bg };
+            draw_cell((*p).x, (*p).y);
+            (*p).x += 1;
+            if (*p).x >= cols() {
+                newline();
             }
-            return;
-        }
-        match c {
-            b'\n' => newline(),
-            b'\r' => (*s()).x = 0,
-            b'\t' => {
-                for _ in 0..4 {
-                    put_char_colored(b' ', fg, bg);
-                }
-            }
-            8 => backspace(),
-            _ => {
-                let p = s();
-                (*p).cells[(*p).y][(*p).x] = Cell { ch: c, fg, bg };
-                draw_cell((*p).x, (*p).y);
-                
-                (*p).x += 1;
-                if (*p).x >= COLS {
-                    newline();
-                }
-            }
-        }
+        },
     }
 }
 
 pub fn put_char(c: u8) {
-    let (fg, bg) = unsafe {
-        if in_target() {
-            (
-                *core::ptr::addr_of!(TGT_FG),
-                *core::ptr::addr_of!(TGT_BG),
-            )
-        } else {
-            ((*s()).fg, (*s()).bg)
-        }
+    let (fg, bg) = if in_console() {
+        terminal::con_colors()
+    } else {
+        unsafe { ((*s()).fg, (*s()).bg) }
     };
     put_char_colored(c, fg, bg);
 }
@@ -662,25 +562,17 @@ pub fn print_hex64(v: u64) {
     }
 }
 
-
 pub fn clear() {
+    if in_console() {
+        terminal::con_clear();
+        return;
+    }
     unsafe {
-        if in_target() {
-            let t = core::ptr::addr_of!(TGT).read();
-            let (w, h) = (
-                core::ptr::addr_of!(TGT_W).read(),
-                core::ptr::addr_of!(TGT_H).read(),
-            );
-            for i in 0..w * h {
-                *t.add(i) = EMPTY_CELL;
-            }
-            core::ptr::addr_of_mut!(TGT_CX).write(0);
-            core::ptr::addr_of_mut!(TGT_CY).write(0);
-            return;
-        }
         let p = s();
-        for y in 0..ROWS {
-            for x in 0..COLS {
+        let r = rows();
+        let c = cols();
+        for y in 0..r {
+            for x in 0..c {
                 (*p).cells[y][x] = EMPTY_CELL;
             }
         }
@@ -692,6 +584,44 @@ pub fn clear() {
         (*p).cur_y = 0;
     }
     repaint();
+}
+
+// --- target cursor/color helpers used by Ted inside Terminal -----------------
+
+pub fn tgt_w() -> usize {
+    if in_console() {
+        terminal::con_cols()
+    } else {
+        cols()
+    }
+}
+
+pub fn tgt_h() -> usize {
+    if in_console() {
+        terminal::con_rows()
+    } else {
+        rows()
+    }
+}
+
+pub fn tgt_cursor() -> (usize, usize) {
+    if in_console() {
+        terminal::con_cursor()
+    } else {
+        (0, 0)
+    }
+}
+
+pub fn set_tgt_cursor(x: usize, y: usize) {
+    if in_console() {
+        terminal::con_set_cursor(x, y);
+    }
+}
+
+pub fn set_tgt_colors(fg: u8, bg: u8) {
+    if in_console() {
+        terminal::con_set_colors(fg, bg);
+    }
 }
 
 // --- core::fmt support ---

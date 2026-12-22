@@ -16,12 +16,7 @@ use crate::vfs;
 const EDIT_MAX: usize = 2048;
 const MAX_PATH: usize = 128;
 
-// Terminal window client dimensions (76x22).
-const TERM_W: usize = crate::terminal::W;
-const TERM_H: usize = crate::terminal::H;
 const EDIT_TOP: usize = 1;
-const EDIT_ROWS: usize = TERM_H - 2; // row 0 = header, row TERM_H - 1 = status
-const STATUS_ROW: usize = TERM_H - 1;
 
 struct EditorState {
     active: bool,
@@ -63,8 +58,17 @@ pub fn close() {
     }
 }
 
-/// Activate Ted inside the currently targeted Terminal buffer.
-/// Caller must have `term::begin_target(terminal_buf, W, H)` active.
+/// Re-render Ted after the Terminal window changes size.
+pub fn refresh() {
+    unsafe {
+        let ed = &mut *core::ptr::addr_of_mut!(ED);
+        if ed.active {
+            render(ed);
+        }
+    }
+}
+
+/// Activate Ted inside the active Terminal console text model.
 pub fn open(path: &str) {
     unsafe {
         let ed = &mut *core::ptr::addr_of_mut!(ED);
@@ -207,12 +211,14 @@ pub fn handle_key(key: Key) -> bool {
                 ed.cursor_idx = line_end(&ed.buf[..ed.len], ed.cursor_idx);
             }
             Key::PageUp => {
-                for _ in 0..EDIT_ROWS {
+                let page = term::tgt_h().saturating_sub(2).max(1);
+                for _ in 0..page {
                     ed.cursor_idx = move_up(&ed.buf[..ed.len], ed.cursor_idx);
                 }
             }
             Key::PageDown => {
-                for _ in 0..EDIT_ROWS {
+                let page = term::tgt_h().saturating_sub(2).max(1);
+                for _ in 0..page {
                     ed.cursor_idx = move_down(&ed.buf[..ed.len], ed.cursor_idx);
                 }
             }
@@ -297,38 +303,41 @@ fn move_down(buf: &[u8], idx: usize) -> usize {
 }
 
 fn draw_chrome(ed: &EditorState) {
+    let cols = term::tgt_w().max(1);
     let path = path_str(ed);
-    for x in 0..TERM_W {
+    for x in 0..cols {
         term::put_at_colored(x, 0, b' ', term::LIGHT_GRAY, term::DARK_GRAY);
     }
     term::draw_text_at_colored(1, 0, "Ted: ", term::YELLOW, term::DARK_GRAY);
-    let max_path_show = TERM_W.saturating_sub(20);
+    let max_path_show = cols.saturating_sub(20);
     let shown = &path[..path.len().min(max_path_show)];
     term::draw_text_at_colored(6, 0, shown, term::WHITE, term::DARK_GRAY);
 
     if ed.dirty {
         let mark_x = 6 + shown.len();
-        if TERM_W > mark_x + 4 {
+        if cols > mark_x + 4 {
             term::draw_text_at_colored(mark_x, 0, " [+]", term::YELLOW, term::DARK_GRAY);
         }
     }
 
     let right = "Terminal";
-    if TERM_W > right.len() + 2 {
-        term::draw_text_at_colored(TERM_W - right.len() - 1, 0, right, term::LIGHT_CYAN, term::DARK_GRAY);
+    if cols > right.len() + 2 {
+        term::draw_text_at_colored(cols - right.len() - 1, 0, right, term::LIGHT_CYAN, term::DARK_GRAY);
     }
 }
 
 fn update_status(ed: &EditorState, line: usize, col: usize) {
-    for x in 0..TERM_W {
-        term::put_at_colored(x, STATUS_ROW, b' ', term::WHITE, term::DARK_GRAY);
+    let cols = term::tgt_w().max(1);
+    let status_row = term::tgt_h().saturating_sub(1);
+    for x in 0..cols {
+        term::put_at_colored(x, status_row, b' ', term::WHITE, term::DARK_GRAY);
     }
     if ed.status_len > 0 {
         let msg = core::str::from_utf8(&ed.status_msg[..ed.status_len]).unwrap_or("");
-        term::draw_text_at_colored(1, STATUS_ROW, msg, ed.status_fg, term::DARK_GRAY);
+        term::draw_text_at_colored(1, status_row, msg, ed.status_fg, term::DARK_GRAY);
     } else {
         let hints = "ESC:Save  ^Q:Quit  ^S:Save  ^T:Raw";
-        term::draw_text_at_colored(1, STATUS_ROW, hints, term::WHITE, term::DARK_GRAY);
+        term::draw_text_at_colored(1, status_row, hints, term::WHITE, term::DARK_GRAY);
     }
 
     let mut pos_buf = [0u8; 32];
@@ -338,8 +347,8 @@ fn update_status(ed: &EditorState, line: usize, col: usize) {
     i += copy_str(&mut pos_buf[i..], ", Col ");
     i += put_num(&mut pos_buf[i..], col as u64);
     let s = core::str::from_utf8(&pos_buf[..i]).unwrap_or("");
-    if TERM_W > s.len() + 2 {
-        term::draw_text_at_colored(TERM_W - s.len() - 1, STATUS_ROW, s, term::YELLOW, term::DARK_GRAY);
+    if cols > s.len() + 2 {
+        term::draw_text_at_colored(cols - s.len() - 1, status_row, s, term::YELLOW, term::DARK_GRAY);
     }
 }
 
@@ -369,6 +378,9 @@ fn put_num(buf: &mut [u8], mut v: u64) -> usize {
 }
 
 fn render(ed: &mut EditorState) {
+    let cols = term::tgt_w().max(1);
+    let rows = term::tgt_h().max(1);
+    let edit_rows = rows.saturating_sub(2).max(1);
     let buf = &ed.buf[..ed.len];
     let cursor_idx = ed.cursor_idx;
 
@@ -397,15 +409,15 @@ fn render(ed: &mut EditorState) {
     // Adjust vertical scroll to follow cursor
     if cur_line < ed.scroll_line {
         ed.scroll_line = cur_line;
-    } else if cur_line >= ed.scroll_line + EDIT_ROWS {
-        ed.scroll_line = cur_line - EDIT_ROWS + 1;
+    } else if cur_line >= ed.scroll_line + edit_rows {
+        ed.scroll_line = cur_line - edit_rows + 1;
     }
 
     // Adjust horizontal scroll to follow cursor
     if cur_col < ed.scroll_col {
         ed.scroll_col = cur_col;
-    } else if cur_col >= ed.scroll_col.saturating_add(TERM_W) {
-        ed.scroll_col = cur_col.saturating_sub(TERM_W - 1);
+    } else if cur_col >= ed.scroll_col.saturating_add(cols) {
+        ed.scroll_col = cur_col.saturating_sub(cols - 1);
     }
 
     draw_chrome(ed);
@@ -413,10 +425,13 @@ fn render(ed: &mut EditorState) {
     let bg = term::theme_bg();
     let fg = term::theme_fg();
 
-    for row in 0..EDIT_ROWS {
+    for row in 0..edit_rows {
         let scr_y = EDIT_TOP + row;
+        if scr_y >= rows {
+            break;
+        }
         let line_num = ed.scroll_line + row;
-        for x in 0..TERM_W {
+        for x in 0..cols {
             term::put_at_colored(x, scr_y, b' ', fg, bg);
         }
 
@@ -429,7 +444,7 @@ fn render(ed: &mut EditorState) {
             };
             let line_bytes = &buf[start..end];
             let visible_start = ed.scroll_col;
-            for (abs_col, &b) in line_bytes.iter().enumerate().skip(visible_start).take(TERM_W) {
+            for (abs_col, &b) in line_bytes.iter().enumerate().skip(visible_start).take(cols) {
                 let x = abs_col - visible_start;
                 if (32..=126).contains(&b) {
                     term::put_at_colored(x, scr_y, b, fg, bg);
@@ -441,15 +456,17 @@ fn render(ed: &mut EditorState) {
     }
 
     // Draw inverted-color cursor block
-    if cur_line >= ed.scroll_line && cur_line < ed.scroll_line + EDIT_ROWS {
+    if cur_line >= ed.scroll_line && cur_line < ed.scroll_line + edit_rows {
         let scr_y = EDIT_TOP + (cur_line - ed.scroll_line);
-        let scr_x = cur_col.saturating_sub(ed.scroll_col).min(TERM_W - 1);
-        let ch = if cursor_idx < buf.len() && buf[cursor_idx] != b'\n' {
-            buf[cursor_idx]
-        } else {
-            b' '
-        };
-        term::put_at_colored(scr_x, scr_y, ch, bg, fg);
+        if scr_y < rows {
+            let scr_x = cur_col.saturating_sub(ed.scroll_col).min(cols - 1);
+            let ch = if cursor_idx < buf.len() && buf[cursor_idx] != b'\n' {
+                buf[cursor_idx]
+            } else {
+                b' '
+            };
+            term::put_at_colored(scr_x, scr_y, ch, bg, fg);
+        }
     }
 
     update_status(ed, cur_line + 1, cur_col + 1);

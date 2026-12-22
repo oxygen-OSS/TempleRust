@@ -17,6 +17,7 @@ mod expr;
 mod fb;
 mod filemgr;
 mod font;
+mod gfx;
 mod hcapi;
 mod hcapps;
 mod int;

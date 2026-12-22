@@ -1,14 +1,24 @@
-//! Minimal overlapping-window server (icewm-simple) + desktop shell.
+//! Pixel-based window manager and compositor.
 //!
-//! Painter's-algorithm compositor over a static desktop (white bg + panel).
-//! Apps live in movable windows with a one-cell title bar (drag to move,
-//! `[X]` to close, click to focus/raise). Each app draws into its own
-//! private cell buffer every frame via `term::begin_target()`, and the WM
-//! recomposes desktop+windows each frame for smooth, trail-free movement.
+//! Windows have raw pixel geometry: `x`/`y` is the top-left of the title bar,
+//! `w`/`h` is the client area in pixels. Each app draws into its own
+//! palette-indexed pixel surface; the WM paints desktop + title bars + client
+//! surfaces through the shared RAM backbuffer.
 
 use crate::keyboard::{self, Key};
 use crate::mouse;
-use crate::term::{self, Cell};
+use crate::term;
+use crate::{fb, gfx};
+
+/// High-RAM arenas for window pixel surfaces and Terminal text storage
+/// (identity-mapped above 32 MiB, outside the kernel's static .bss budget).
+/// Each surface gets 2 MiB, enough for a full 1920x1080 client (2,073,600 B).
+pub const SURF_CALC_ADDR: usize = 0x0200_0000;
+pub const SURF_FILEMGR_ADDR: usize = 0x0220_0000;
+pub const SURF_SYSMON_ADDR: usize = 0x0240_0000;
+pub const SURF_TERM_ADDR: usize = 0x0260_0000;
+pub const TERM_TEXT_ADDR: usize = 0x0280_0000;
+pub const TERM_HIST_ADDR: usize = 0x0282_0000;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind {
@@ -29,14 +39,30 @@ impl Kind {
     }
 }
 
+const PANEL_ITEMS: [(&str, u8, Kind); 4] = [
+    ("[ Term ]", term::LIGHT_GREEN, Kind::Terminal),
+    ("[ Files ]", term::LIGHT_CYAN, Kind::FileMgr),
+    ("[ Calc ]", term::YELLOW, Kind::Calc),
+    ("[ Monitor ]", term::LIGHT_GREEN, Kind::SysMon),
+];
+
+// Resize edge flags (bitmask)
+const RESIZE_NONE: usize = 0;
+const RESIZE_LEFT: usize = 1;
+const RESIZE_RIGHT: usize = 2;
+const RESIZE_TOP: usize = 4;
+const RESIZE_BOTTOM: usize = 8;
+/// Resize grip: mostly outside the window edge so app clicks stay clean.
+const RESIZE_GRIP_OUT: isize = 7;
+const RESIZE_GRIP_IN: isize = 2;
+
 #[derive(Clone, Copy)]
-pub struct Win {
+struct Win {
     kind: Kind,
-    x: isize, // pixel position
-    y: isize, // pixel position
-    w: usize,
-    h: usize, // client area in cells (title bar is one extra row above)
-    /// marks the buffer as needing a blit (app content changed)
+    x: isize,
+    y: isize,
+    w: isize,
+    h: isize,
     changed: bool,
 }
 
@@ -51,18 +77,31 @@ static mut WINS: [Win; MAX_WINDOWS] = [Win {
 }; MAX_WINDOWS];
 static mut N: usize = 0;
 
-/// drag state
+// Drag state (move window)
 static mut DRAG: bool = false;
-static mut GRAB_DX: isize = 0;
-static mut GRAB_DY: isize = 0;
+static mut DRAG_DX: isize = 0;
+static mut DRAG_DY: isize = 0;
 static mut PREV_LEFT: bool = false;
+
+// Resize state
+static mut RESIZING: bool = false;
+static mut RESIZE_EDGE: usize = RESIZE_NONE;
+static mut RESIZE_ORIG_X: isize = 0;
+static mut RESIZE_ORIG_Y: isize = 0;
+static mut RESIZE_ORIG_W: isize = 0;
+static mut RESIZE_ORIG_H: isize = 0;
+static mut RESIZE_GRAB_MX: isize = 0;
+static mut RESIZE_GRAB_MY: isize = 0;
+
+// Last framebuffer size seen by the compositor (for resolution changes).
+static mut LAST_FB_W: usize = 0;
+static mut LAST_FB_H: usize = 0;
 
 struct AppApi {
     size: fn() -> (usize, usize),
     open: fn(),
     frame: fn(focused: bool, key: Option<Key>, click: Option<(usize, usize)>) -> bool,
-    buffer: fn() -> *mut Cell,
-    target: fn() -> *mut Cell,
+    surface: fn() -> *mut u8,
 }
 
 fn api(kind: Kind) -> AppApi {
@@ -71,98 +110,169 @@ fn api(kind: Kind) -> AppApi {
             size: crate::terminal::win_size,
             open: crate::terminal::win_open,
             frame: crate::terminal::win_frame,
-            buffer: crate::terminal::win_buffer,
-            target: crate::terminal::win_target_buffer,
+            surface: crate::terminal::win_surface,
         },
         Kind::Calc => AppApi {
             size: crate::calc_gui::win_size,
             open: crate::calc_gui::win_open,
             frame: crate::calc_gui::win_frame,
-            buffer: crate::calc_gui::win_buffer,
-            target: crate::calc_gui::win_buffer,
+            surface: crate::calc_gui::win_surface,
         },
         Kind::SysMon => AppApi {
             size: crate::sysmon::win_size,
             open: crate::sysmon::win_open,
             frame: crate::sysmon::win_frame,
-            buffer: crate::sysmon::win_buffer,
-            target: crate::sysmon::win_buffer,
+            surface: crate::sysmon::win_surface,
         },
         Kind::FileMgr => AppApi {
             size: crate::filemgr::win_size,
             open: crate::filemgr::win_open,
             frame: crate::filemgr::win_frame,
-            buffer: crate::filemgr::win_buffer,
-            target: crate::filemgr::win_buffer,
+            surface: crate::filemgr::win_surface,
         },
+    }
+}
+
+fn panel_h() -> isize {
+    fb::bar_h() as isize
+}
+
+fn title_h() -> isize {
+    fb::bar_h() as isize
+}
+
+fn min_client_w() -> isize {
+    (fb::font_w() * 16) as isize
+}
+
+fn min_client_h() -> isize {
+    (fb::font_h() * 8) as isize
+}
+
+fn close_width(w: isize) -> isize {
+    let fw = fb::font_w() as isize;
+    (fw * 3 + 16).min(w).max(1)
+}
+
+fn find_kind(kind: Kind) -> Option<usize> {
+    unsafe {
+        let n = *core::ptr::addr_of!(N);
+        let wins = core::ptr::addr_of!(WINS) as *const Win;
+        for i in 0..n {
+            if (*wins.add(i)).kind == kind {
+                return Some(i);
+            }
+        }
+        None
+    }
+}
+
+fn clamp_window(w: &mut Win) {
+    let sw = fb::width() as isize;
+    let sh = fb::height() as isize;
+    let top = panel_h();
+    let minw = min_client_w().min(sw).max(1);
+    let minh = min_client_h().min((sh - top - title_h()).max(1)).max(1);
+    let maxw = sw.max(minw);
+    let maxh = (sh - top - title_h()).max(minh);
+    w.w = w.w.clamp(minw, maxw);
+    w.h = w.h.clamp(minh, maxh);
+    let max_x = (sw - w.w).max(0);
+    let max_y = (sh - title_h() - w.h).max(top);
+    w.x = w.x.clamp(0, max_x);
+    w.y = w.y.clamp(top, max_y);
+}
+
+fn clamp_all_windows() {
+    unsafe {
+        let n = *core::ptr::addr_of!(N);
+        let wins = core::ptr::addr_of_mut!(WINS) as *mut Win;
+        for i in 0..n {
+            let mut w = *wins.add(i);
+            clamp_window(&mut w);
+            if w.x != (*wins.add(i)).x
+                || w.y != (*wins.add(i)).y
+                || w.w != (*wins.add(i)).w
+                || w.h != (*wins.add(i)).h
+            {
+                w.changed = true;
+            }
+            *wins.add(i) = w;
+        }
     }
 }
 
 /// Open or focus `kind` in the persistent desktop compositor.
 pub fn open(kind: Kind) {
     unsafe {
-        let n = *core::ptr::addr_of!(N);
-        let wins = core::ptr::addr_of_mut!(WINS);
-        // already open? raise + focus
-        for i in 0..n {
-            if (*wins)[i].kind == kind {
-                raise(i);
-                return;
-            }
+        if let Some(i) = find_kind(kind) {
+            raise(i);
+            return;
         }
+        let n = *core::ptr::addr_of!(N);
         if n >= MAX_WINDOWS {
             return;
         }
         let a = api(kind);
-        let (w, h) = (a.size)();
-        let (x, y) = cascade(kind, n, w, h);
-        (*wins)[n] = Win {
+        let (pw, ph) = (a.size)();
+        let mut win = Win {
             kind,
-            x,
-            y,
-            w,
-            h,
+            x: 0,
+            y: 0,
+            w: pw as isize,
+            h: ph as isize,
             changed: true,
         };
+        clamp_window(&mut win);
+        let (x, y) = cascade(kind, n, win.w, win.h);
+        win.x = x;
+        win.y = y;
+        clamp_window(&mut win);
+        let wins = core::ptr::addr_of_mut!(WINS) as *mut Win;
+        *wins.add(n) = win;
         core::ptr::addr_of_mut!(N).write(n + 1);
-        term::begin_target((a.target)(), w, h);
+
+        let saved = gfx::save();
+        gfx::begin((a.surface)(), win.w as usize, win.h as usize);
         (a.open)();
-        term::end_target();
+        gfx::restore(saved);
     }
 }
 
-unsafe fn cascade(kind: Kind, n: usize, w: usize, h: usize) -> (isize, isize) {
-    let cw = crate::fb::cell_w().max(1) as isize;
-    let ch = crate::fb::cell_h().max(1) as isize;
-    if kind == Kind::Terminal && n == 0 {
-        return (2 * cw, 2 * ch);
-    }
-    let step = 3isize * cw;
-    let x = 2 * cw + (n % 5) as isize * step;
-    let y = 2 * ch + (n % 5) as isize * ch;
-    let max_x = (term::COLS as isize * cw - w as isize * cw).max(0);
-    let max_y = (term::ROWS as isize * ch - h as isize * ch - ch).max(1 * ch);
-    (
-        x.clamp(0, max_x),
-        y.clamp(1 * ch, max_y),
-    )
+fn cascade(kind: Kind, n: usize, w: isize, h: isize) -> (isize, isize) {
+    let sw = fb::width() as isize;
+    let sh = fb::height() as isize;
+    let top = panel_h();
+    let pad = (fb::font_w() as isize * 2).max(8);
+    let step_x = pad * 2;
+    let step_y = pad;
+    let (mut x, mut y) = if kind == Kind::Terminal && n == 0 {
+        (pad, top + pad)
+    } else {
+        (
+            pad + (n % 5) as isize * step_x,
+            top + pad + (n % 5) as isize * step_y,
+        )
+    };
+    let max_x = (sw - w).max(0);
+    let max_y = (sh - title_h() - h).max(top);
+    x = x.clamp(0, max_x);
+    y = y.clamp(top, max_y);
+    (x, y)
 }
 
-/// move window `i` to the top of the z order (last = topmost + focused)
+/// Move window `i` to the top of the z order (last = topmost + focused).
 unsafe fn raise(i: usize) {
     let n = *core::ptr::addr_of!(N);
     if i >= n || i + 1 == n {
         return;
     }
-    let wins = core::ptr::addr_of_mut!(WINS);
-    let w = (*wins)[i];
+    let wins = core::ptr::addr_of_mut!(WINS) as *mut Win;
+    let w = *wins.add(i);
     for j in i..n - 1 {
-        (*wins)[j] = (*wins)[j + 1];
+        *wins.add(j) = *wins.add(j + 1);
     }
-    (*wins)[n - 1] = w;
-    for k in 0..n {
-        (*wins)[k].changed = true;
-    }
+    *wins.add(n - 1) = w;
 }
 
 unsafe fn close(i: usize) {
@@ -170,9 +280,9 @@ unsafe fn close(i: usize) {
     if i >= n {
         return;
     }
-    let wins = core::ptr::addr_of_mut!(WINS);
+    let wins = core::ptr::addr_of_mut!(WINS) as *mut Win;
     for j in i..n - 1 {
-        (*wins)[j] = (*wins)[j + 1];
+        *wins.add(j) = *wins.add(j + 1);
     }
     core::ptr::addr_of_mut!(N).write(n - 1);
 }
@@ -180,8 +290,6 @@ unsafe fn close(i: usize) {
 /// Desktop shell: white background, top panel, always-on compositor.
 pub fn desktop_loop() -> ! {
     draw_desktop_base();
-    term::snapshot_desktop();
-    // start with a terminal window
     open(Kind::Terminal);
     loop {
         frame();
@@ -191,273 +299,214 @@ pub fn desktop_loop() -> ! {
 
 pub fn reset_desktop() {
     draw_desktop_base();
-    term::snapshot_desktop();
 }
 
 fn draw_desktop_base() {
-    // white desktop everywhere
-    let bg = term::WHITE;
-    for y in 0..term::ROWS {
-        for x in 0..term::COLS {
-            term::put_at_colored(x, y, b' ', term::BLACK, bg);
+    fb::fill_rect(0, 0, fb::width(), fb::height(), term::WHITE);
+    draw_panel();
+}
+
+fn panel_metrics() -> (usize, usize, usize, usize) {
+    let bar = fb::bar_h();
+    let fh = fb::font_h();
+    let fw = fb::font_w();
+    let pad = (fw / 2).max(4);
+    let text_y = (bar.saturating_sub(fh)) / 2;
+    let start_x = pad + fb::text_width_px("TempleRust") + pad * 3;
+    (bar, text_y, pad, start_x)
+}
+
+fn push_num(buf: &mut [u8], i: &mut usize, mut v: u64) {
+    let mut tmp = [0u8; 20];
+    let mut n = 0usize;
+    if v == 0 {
+        tmp[0] = b'0';
+        n = 1;
+    }
+    while v > 0 {
+        tmp[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    for j in (0..n).rev() {
+        if *i < buf.len() {
+            buf[*i] = tmp[j];
+            *i += 1;
         }
     }
-    draw_panel();
+}
+
+fn push_2(buf: &mut [u8], i: &mut usize, v: u64) {
+    if *i + 1 < buf.len() {
+        buf[*i] = b'0' + (v / 10) as u8;
+        buf[*i + 1] = b'0' + (v % 10) as u8;
+        *i += 2;
+    }
 }
 
 fn draw_panel() {
     let bg = term::DARK_GRAY;
-    let fg = term::WHITE;
-    // panel bar on row 0
-    for x in 0..term::COLS {
-        term::put_at_colored(x, 0, b' ', fg, bg);
+    let fw = fb::width();
+    let (bar, text_y, pad, mut x) = panel_metrics();
+    let fh = fb::font_h();
+    fb::fill_rect(0, 0, fw, bar, bg);
+    fb::draw_text_px(pad, text_y, "TempleRust", term::YELLOW);
+
+    let box_h = fh + 4;
+    let box_y = bar.saturating_sub(box_h) / 2;
+    let fw_px = fb::font_w();
+    for (label, fg, _) in PANEL_ITEMS.iter() {
+        let bw = label.len() * fw_px + pad * 2;
+        fb::fill_rect(x, box_y, bw, box_h, term::BLUE);
+        fb::draw_text_px(x + pad, text_y, label, *fg);
+        x += bw + pad;
     }
-    term::draw_text_at_colored(1, 0, "TempleRust", term::YELLOW, bg);
-    // app launchers
-    term::draw_text_at_colored(13, 0, "[ Term ]", term::LIGHT_GREEN, term::BLUE);
-    term::draw_text_at_colored(23, 0, "[ Files ]", term::LIGHT_CYAN, term::BLUE);
-    term::draw_text_at_colored(34, 0, "[ Calc ]", term::YELLOW, term::BLUE);
-    term::draw_text_at_colored(44, 0, "[ Monitor ]", term::LIGHT_GREEN, term::BLUE);
-    // right side: clock + fps
+
+    // right side: uptime + FPS
     let secs = crate::shell::uptime_ms() / 1000;
     let (h, m, s) = ((secs / 3600) % 100, (secs / 60) % 60, secs % 60);
-    let mut tb = [0u8; 16];
-    // HH:MM:SS
-    tb[0] = b'0' + (h / 10) as u8;
-    tb[1] = b'0' + (h % 10) as u8;
-    tb[2] = b':';
-    tb[3] = b'0' + (m / 10) as u8;
-    tb[4] = b'0' + (m % 10) as u8;
-    tb[5] = b':';
-    tb[6] = b'0' + (s / 10) as u8;
-    tb[7] = b'0' + (s % 10) as u8;
-    if let Ok(ts) = core::str::from_utf8(&tb[..8]) {
-        let mut info = [0u8; 32];
-        let mut i = 0usize;
-        for &c in b"UP " {
-            info[i] = c;
-            i += 1;
-        }
-        for &c in ts.as_bytes() {
-            info[i] = c;
-            i += 1;
-        }
-        for &c in b"  FPS " {
-            info[i] = c;
-            i += 1;
-        }
-        // fps
-        let f = term::fps();
-        let mut fb = [0u8; 10];
-        let mut j = fb.len();
-        let mut v = f;
-        if v == 0 {
-            j -= 1;
-            fb[j] = b'0';
-        }
-        while v > 0 {
-            j -= 1;
-            fb[j] = b'0' + (v % 10) as u8;
-            v /= 10;
-        }
-        for &c in &fb[j..] {
-            info[i] = c;
-            i += 1;
-        }
-        if let Ok(s) = core::str::from_utf8(&info[..i]) {
-            let col = term::COLS.saturating_sub(s.len() + 1);
-            term::draw_text_at_colored(col, 0, s, term::LIGHT_GRAY, bg);
-        }
+    let mut buf = [0u8; 32];
+    let mut i = 0usize;
+    for &c in b"UP " {
+        buf[i] = c;
+        i += 1;
+    }
+    push_2(&mut buf, &mut i, h);
+    buf[i] = b':';
+    i += 1;
+    push_2(&mut buf, &mut i, m);
+    buf[i] = b':';
+    i += 1;
+    push_2(&mut buf, &mut i, s);
+    for &c in b"  FPS " {
+        buf[i] = c;
+        i += 1;
+    }
+    push_num(&mut buf, &mut i, term::fps());
+    if let Ok(info) = core::str::from_utf8(&buf[..i]) {
+        fb::draw_text_right_px(fw.saturating_sub(pad), text_y, info, term::LIGHT_GRAY);
     }
 }
 
-fn handle_panel_click(col: usize) -> bool {
-    // [ Term ] 13..21, [ Files ] 23..32, [ Calc ] 34..42, [ Monitor ] 44..55
-    if col >= 13 && col <= 21 {
-        open(Kind::Terminal);
-        true
-    } else if col >= 23 && col <= 32 {
-        open(Kind::FileMgr);
-        true
-    } else if col >= 34 && col <= 42 {
-        open(Kind::Calc);
-        true
-    } else if col >= 44 && col <= 55 {
-        open(Kind::SysMon);
-        true
-    } else {
-        false
+fn panel_hit(mx: isize) -> Option<Kind> {
+    if mx < 0 {
+        return None;
     }
+    let (_, _, pad, mut x) = panel_metrics();
+    let fw_px = fb::font_w();
+    for (label, _, kind) in PANEL_ITEMS.iter() {
+        let bw = label.len() * fw_px + pad * 2;
+        if mx >= x as isize && mx < (x + bw) as isize {
+            return Some(*kind);
+        }
+        x += bw + pad;
+    }
+    None
 }
 
-/// Draw a window's cell buffer directly to the framebuffer at a pixel
-/// position — same approach the mouse cursor uses (fb::fill_rect at raw
-/// pixels), so windows move freely instead of snapping to the cell grid.
-fn draw_window_to_fb(x_px: isize, y_px: isize, buf: *const Cell, w: usize, h: usize) {
-    let cw = crate::fb::cell_w().max(1) as isize;
-    let ch = crate::fb::cell_h().max(1) as isize;
-    let fw = term::COLS as isize * cw;
-    let fh = term::ROWS as isize * ch;
-    for row in 0..h {
-        for col in 0..w {
-            let cell = unsafe { *buf.add(row * w + col) };
-            let px = x_px + col as isize * cw;
-            let py = y_px + row as isize * ch;
-            if px < 0 || px >= fw || py < 0 || py >= fh {
-                continue;
-            }
-            let px = px as usize;
-            let py = py as usize;
-            crate::fb::fill_rect(px, py, cw as usize, ch as usize, cell.bg);
-            if cell.ch != b' ' {
-                crate::fb::draw_glyph_at_px(px, py, cell.ch, cell.fg);
-            }
-        }
-    }
-}
-
-/// Fill desktop pixels below the panel bar that are not covered by any open
-/// window. This avoids erasing active windows to white on the visible
-/// framebuffer every frame (which caused windows to flash/disappear), while
-/// still cleanly erasing trails left behind when a window moves or closes.
-unsafe fn fill_uncovered_desktop(wins: *const Win, n: usize) {
-    let cw = crate::fb::cell_w().max(1) as isize;
-    let ch = crate::fb::cell_h().max(1) as isize;
-    let fw = (term::COLS as isize * cw) as usize;
-    let fh = (term::ROWS as isize * ch) as usize;
-    let start_y = ch.max(0) as usize;
-
-    let mut spans = [(0usize, 0usize); MAX_WINDOWS];
-    for py in start_y..fh {
-        let py_i = py as isize;
-        let mut count = 0usize;
-        for i in 0..n {
-            let w = &*wins.add(i);
-            let top = w.y;
-            let bot = w.y + (w.h as isize + 1) * ch;
-            if py_i >= top && py_i < bot {
-                let x0 = w.x.clamp(0, fw as isize) as usize;
-                let x1 = (w.x + w.w as isize * cw).clamp(0, fw as isize) as usize;
-                if x0 < x1 {
-                    spans[count] = (x0, x1);
-                    count += 1;
-                }
-            }
-        }
-        if count == 0 {
-            crate::fb::fill_rect(0, py, fw, 1, term::WHITE);
-            continue;
-        }
-        // Insertion sort by start X (n <= MAX_WINDOWS = 6).
-        for i in 1..count {
-            let key = spans[i];
-            let mut j = i;
-            while j > 0 && spans[j - 1].0 > key.0 {
-                spans[j] = spans[j - 1];
-                j -= 1;
-            }
-            spans[j] = key;
-        }
-        let mut cur = 0usize;
-        for &(x0, x1) in &spans[..count] {
-            if x0 > cur {
-                crate::fb::fill_rect(cur, py, x0 - cur, 1, term::WHITE);
-            }
-            if x1 > cur {
-                cur = x1;
-            }
-        }
-        if cur < fw {
-            crate::fb::fill_rect(cur, py, fw - cur, 1, term::WHITE);
-        }
-    }
-}
-
-/// Draw a window title bar directly to the framebuffer at a pixel position.
-fn draw_title_to_fb(kind: Kind, x_px: isize, y_px: isize, w: usize, focused: bool) {
-    let cw = crate::fb::cell_w().max(1) as isize;
-    let ch = crate::fb::cell_h().max(1) as isize;
-    let fw = term::COLS as isize * cw;
-    let fh = term::ROWS as isize * ch;
-    if y_px < 0 || y_px >= fh {
+fn draw_title(kind: Kind, x: isize, y: isize, w: isize, focused: bool) {
+    if w <= 0 {
         return;
     }
+    let bar = title_h();
+    let fh = fb::font_h() as isize;
+    let fw = fb::font_w() as isize;
     let (fg, bg) = if focused {
         (term::WHITE, term::DARK_GRAY)
     } else {
         (term::LIGHT_GRAY, term::BLACK)
     };
-    // Fill title bar background
-    for i in 0..w as isize {
-        let px = x_px + i * cw;
-        if px >= 0 && px < fw {
-            crate::fb::fill_rect(px as usize, y_px as usize, cw as usize, ch as usize, bg);
-        }
+    fb::fill_rect(x as usize, y as usize, w as usize, bar as usize, bg);
+
+    let pad = 8isize;
+    let text_y = y + (bar - fh) / 2;
+    let cw = close_width(w);
+    let max_title_w = (w - cw - pad * 2).max(0) as usize;
+    if max_title_w > 0 && text_y >= 0 {
+        fb::draw_text_clipped_px(
+            (x + pad).max(0) as usize,
+            text_y as usize,
+            max_title_w,
+            kind.title(),
+            if focused { term::YELLOW } else { fg },
+        );
     }
-    // Title text
-    let t = kind.title();
-    for (i, b) in t.bytes().enumerate() {
-        let px = x_px + (2 + i) as isize * cw;
-        if px >= 0 && px < fw.saturating_sub(4 * cw) {
-            crate::fb::draw_glyph_at_px(
-                px as usize,
-                y_px as usize,
-                b,
-                if focused { term::YELLOW } else { fg },
-            );
-        }
+
+    let cx = x + w - cw;
+    let tw = fb::text_width_px("[X]") as isize;
+    let tx = cx + (cw - tw) / 2;
+    if tx >= 0 && text_y >= 0 {
+        fb::draw_text_px(tx as usize, text_y as usize, "[X]", term::LIGHT_RED);
     }
-    // Close button [X]
-    let bx = x_px + (w as isize - 3) * cw;
-    if bx >= 0 && bx < fw {
-        for (offset, ch) in [b'[', b'X', b']'].iter().enumerate() {
-            let gx = bx + offset as isize * cw;
-            if gx >= 0 && gx < fw {
-                crate::fb::draw_glyph_at_px(gx as usize, y_px as usize, *ch, term::LIGHT_RED);
-            }
-        }
+    let _ = fw;
+}
+
+fn draw_window(win: &Win, focused: bool) {
+    if win.w <= 0 || win.h <= 0 {
+        return;
     }
+    let surf = (api(win.kind).surface)();
+    fb::blit_indexed(
+        win.x,
+        win.y + title_h(),
+        win.w as usize,
+        win.h as usize,
+        surf,
+    );
+    draw_title(win.kind, win.x, win.y, win.w, focused);
 }
 
 /// One compositor frame: input routing, app updates, compositing.
 pub fn frame() {
     unsafe {
-        let mut n = *core::ptr::addr_of!(N);
         let wins = core::ptr::addr_of_mut!(WINS) as *mut Win;
-        let cw = crate::fb::cell_w().max(1) as isize;
-        let ch = crate::fb::cell_h().max(1) as isize;
 
-        // --- input -------------------------------------------------------
+        // Reflow windows if the framebuffer resolution changed.
+        let fw_now = fb::width();
+        let fh_now = fb::height();
+        let last_w = *core::ptr::addr_of!(LAST_FB_W);
+        let last_h = *core::ptr::addr_of!(LAST_FB_H);
+        if fw_now != last_w || fh_now != last_h {
+            core::ptr::addr_of_mut!(LAST_FB_W).write(fw_now);
+            core::ptr::addr_of_mut!(LAST_FB_H).write(fh_now);
+            if last_w != 0 || last_h != 0 {
+                clamp_all_windows();
+                mouse::clamp_to_screen();
+            }
+        }
+
         let key = keyboard::poll();
         let mev = mouse::poll();
 
         let mut drag = *core::ptr::addr_of!(DRAG);
-        let mut gdx = *core::ptr::addr_of!(GRAB_DX);
-        let mut gdy = *core::ptr::addr_of!(GRAB_DY);
+        let mut drag_dx = *core::ptr::addr_of!(DRAG_DX);
+        let mut drag_dy = *core::ptr::addr_of!(DRAG_DY);
+        let mut resizing = *core::ptr::addr_of!(RESIZING);
+        let mut resize_edge = *core::ptr::addr_of!(RESIZE_EDGE);
 
-        // press edge detection
         let prev_left = *core::ptr::addr_of!(PREV_LEFT);
-        let left_now = mev.map(|m| m.left).unwrap_or(false);
+        // Mouse packets only arrive on movement/button changes; keep the
+        // previous button state when no packet was polled this frame.
+        let left_now = mev.map(|m| m.left).unwrap_or(prev_left);
         let pressed = left_now && !prev_left;
         core::ptr::addr_of_mut!(PREV_LEFT).write(left_now);
+
+        let top = panel_h();
+        let bar = title_h();
 
         if let Some(mev) = mev {
             let mx = mev.x as isize;
             let my = mev.y as isize;
-            let mcol = mx / cw;
-            let mrow = my / ch;
+
             if mev.wheel != 0 {
+                let n = *core::ptr::addr_of!(N);
                 for i in (0..n).rev() {
                     let win = &*wins.add(i);
-                    let wx = win.x;
-                    let wy = win.y;
-                    let ww_px = win.w as isize * cw;
-                    let wh_px = win.h as isize * ch;
                     if win.kind == Kind::Terminal
-                        && mx >= wx
-                        && mx < wx + ww_px
-                        && my >= wy + ch
-                        && my < wy + ch + wh_px
+                        && mx >= win.x
+                        && mx < win.x + win.w
+                        && my >= win.y + bar
+                        && my < win.y + bar + win.h
                     {
                         crate::terminal::scroll_wheel(mev.wheel);
                         (*wins.add(i)).changed = true;
@@ -467,126 +516,235 @@ pub fn frame() {
             }
 
             if left_now {
-                if !drag && pressed {
-                    // hit-test windows topmost first (in pixels, matching rendering)
-                    let mut hit: usize = usize::MAX;
-                    let mut window_hit = false;
+                if !drag && !resizing && pressed {
+                    // Resize grips first (topmost window first).
+                    let mut edge_found = RESIZE_NONE;
+                    let mut edge_hit = usize::MAX;
+                    let n = *core::ptr::addr_of!(N);
                     for i in (0..n).rev() {
                         let w = &*wins.add(i);
                         let wx = w.x;
                         let wy = w.y;
-                        let ww_px = w.w as isize * cw;
-                        let wh_px = w.h as isize * ch;
-                        // title bar
-                        if my >= wy && my < wy + ch && mx >= wx && mx < wx + ww_px {
-                            window_hit = true;
-                            if mx >= wx + (w.w as isize - 3) * cw {
-                                close(i);
-                            } else {
-                                hit = i;
-                                drag = true;
-                                // pixel offset from window left/top edge to mouse
-                                gdx = mx - w.x;
-                                gdy = my - w.y;
-                                core::ptr::addr_of_mut!(GRAB_DX).write(gdx);
-                                core::ptr::addr_of_mut!(GRAB_DY).write(gdy);
-                                core::ptr::addr_of_mut!(DRAG).write(true);
+                        let total_h = bar + w.h;
+                        let in_v = my >= wy - RESIZE_GRIP_OUT && my < wy + total_h + RESIZE_GRIP_OUT;
+                        let in_h = mx >= wx - RESIZE_GRIP_OUT && mx < wx + w.w + RESIZE_GRIP_OUT;
+
+                        let at_left = mx >= wx - RESIZE_GRIP_OUT && mx < wx + RESIZE_GRIP_IN;
+                        let at_right = mx >= wx + w.w - RESIZE_GRIP_IN
+                            && mx < wx + w.w + RESIZE_GRIP_OUT;
+                        let top_grip_start = (wy - RESIZE_GRIP_OUT).max(top);
+                        let at_top = my >= top_grip_start && my < wy + RESIZE_GRIP_IN;
+                        let at_bottom =
+                            my >= wy + total_h - RESIZE_GRIP_IN && my < wy + total_h + RESIZE_GRIP_OUT;
+
+                        let mut edge = RESIZE_NONE;
+                        if at_left && in_v {
+                            edge |= RESIZE_LEFT;
+                        }
+                        if at_right && in_v {
+                            edge |= RESIZE_RIGHT;
+                        }
+                        if at_top && in_h {
+                            edge |= RESIZE_TOP;
+                        }
+                        if at_bottom && in_h {
+                            edge |= RESIZE_BOTTOM;
+                        }
+                        if edge != RESIZE_NONE {
+                            edge_found = edge;
+                            edge_hit = i;
+                            break;
+                        }
+                    }
+
+                    if edge_found != RESIZE_NONE {
+                        let i = edge_hit;
+                        let w = *wins.add(i);
+                        resizing = true;
+                        resize_edge = edge_found;
+                        core::ptr::addr_of_mut!(RESIZING).write(true);
+                        core::ptr::addr_of_mut!(RESIZE_EDGE).write(resize_edge);
+                        core::ptr::addr_of_mut!(RESIZE_ORIG_X).write(w.x);
+                        core::ptr::addr_of_mut!(RESIZE_ORIG_Y).write(w.y);
+                        core::ptr::addr_of_mut!(RESIZE_ORIG_W).write(w.w);
+                        core::ptr::addr_of_mut!(RESIZE_ORIG_H).write(w.h);
+                        core::ptr::addr_of_mut!(RESIZE_GRAB_MX).write(mx);
+                        core::ptr::addr_of_mut!(RESIZE_GRAB_MY).write(my);
+                        raise(i);
+                    } else {
+                        // Hit-test windows topmost first.
+                        let n = *core::ptr::addr_of!(N);
+                        let mut hit: usize = usize::MAX;
+                        let mut window_hit = false;
+                        for i in (0..n).rev() {
+                            let w = &*wins.add(i);
+                            if my >= w.y
+                                && my < w.y + bar
+                                && mx >= w.x
+                                && mx < w.x + w.w
+                            {
+                                window_hit = true;
+                                let cw = close_width(w.w);
+                                if mx >= w.x + w.w - cw {
+                                    close(i);
+                                } else {
+                                    hit = i;
+                                    drag = true;
+                                    drag_dx = mx - w.x;
+                                    drag_dy = my - w.y;
+                                    core::ptr::addr_of_mut!(DRAG).write(true);
+                                    core::ptr::addr_of_mut!(DRAG_DX).write(drag_dx);
+                                    core::ptr::addr_of_mut!(DRAG_DY).write(drag_dy);
+                                }
+                                break;
                             }
-                            break;
+                            if my >= w.y + bar
+                                && my < w.y + bar + w.h
+                                && mx >= w.x
+                                && mx < w.x + w.w
+                            {
+                                window_hit = true;
+                                hit = i;
+                                break;
+                            }
                         }
-                        // client area (below the title bar)
-                        if my >= wy + ch && my < wy + ch + wh_px && mx >= wx && mx < wx + ww_px {
-                            window_hit = true;
-                            hit = i;
-                            break;
+                        if hit != usize::MAX && hit < *core::ptr::addr_of!(N) {
+                            raise(hit);
                         }
-                    }
-                    if hit != usize::MAX && hit < *core::ptr::addr_of!(N) {
-                        raise(hit);
-                    }
-                    if !window_hit && mrow == 0 {
-                        handle_panel_click(mcol as usize);
+                        if !window_hit && my < top {
+                            if let Some(kind) = panel_hit(mx) {
+                                open(kind);
+                            }
+                        }
                     }
                 } else if drag {
-                    let nn = *core::ptr::addr_of!(N);
-                    if nn > 0 {
-                        let i = nn - 1;
-                        let w = &mut *wins.add(i);
-                        let max_x = (term::COLS as isize * cw - w.w as isize * cw).max(0);
-                        let max_y = (term::ROWS as isize * ch - w.h as isize * ch - ch).max(1 * ch);
-                        let nx = (mx - gdx).clamp(0, max_x);
-                        let ny = (my - gdy).clamp(1 * ch, max_y);
+                    let n = *core::ptr::addr_of!(N);
+                    if n > 0 {
+                        let w = &mut *wins.add(n - 1);
+                        let sw = fb::width() as isize;
+                        let sh = fb::height() as isize;
+                        let nx = (mx - drag_dx).clamp(0, (sw - w.w).max(0));
+                        let ny = (my - drag_dy).clamp(top, (sh - bar - w.h).max(top));
                         if nx != w.x || ny != w.y {
                             w.x = nx;
                             w.y = ny;
+                            w.changed = true;
+                        }
+                    }
+                } else if resizing {
+                    let n = *core::ptr::addr_of!(N);
+                    if n > 0 {
+                        let w = &mut *wins.add(n - 1);
+                        let sw = fb::width() as isize;
+                        let sh = fb::height() as isize;
+                        let minw = min_client_w().min(sw).max(1);
+                        let minh = min_client_h().max(1);
+
+                        let orig_x = *core::ptr::addr_of!(RESIZE_ORIG_X);
+                        let orig_y = *core::ptr::addr_of!(RESIZE_ORIG_Y);
+                        let orig_w = *core::ptr::addr_of!(RESIZE_ORIG_W);
+                        let orig_h = *core::ptr::addr_of!(RESIZE_ORIG_H);
+                        let grab_mx = *core::ptr::addr_of!(RESIZE_GRAB_MX);
+                        let grab_my = *core::ptr::addr_of!(RESIZE_GRAB_MY);
+
+                        let mut new_x = orig_x;
+                        let mut new_y = orig_y;
+                        let mut new_w = orig_w;
+                        let mut new_h = orig_h;
+
+                        if resize_edge & RESIZE_LEFT != 0 {
+                            let right = orig_x + orig_w;
+                            let nx = (orig_x + (mx - grab_mx)).clamp(0, (right - minw).max(0));
+                            new_x = nx;
+                            new_w = right - nx;
+                        }
+                        if resize_edge & RESIZE_RIGHT != 0 {
+                            let max_w = (sw - new_x).max(minw);
+                            new_w = (orig_w + (mx - grab_mx)).clamp(minw, max_w);
+                        }
+                        if resize_edge & RESIZE_TOP != 0 {
+                            let bottom = orig_y + bar + orig_h;
+                            let max_y = (bottom - bar - minh).max(top);
+                            let ny = (orig_y + (my - grab_my)).clamp(top, max_y);
+                            new_y = ny;
+                            new_h = (bottom - bar - ny).max(minh);
+                        }
+                        if resize_edge & RESIZE_BOTTOM != 0 {
+                            let max_h = (sh - new_y - bar).max(minh);
+                            new_h = (orig_h + (my - grab_my)).clamp(minh, max_h);
+                        }
+
+                        if new_x != w.x || new_y != w.y || new_w != w.w || new_h != w.h {
+                            w.x = new_x;
+                            w.y = new_y;
+                            w.w = new_w;
+                            w.h = new_h;
+                            w.changed = true;
                         }
                     }
                 }
             } else if drag {
                 drag = false;
                 core::ptr::addr_of_mut!(DRAG).write(false);
+            } else if resizing {
+                resizing = false;
+                core::ptr::addr_of_mut!(RESIZING).write(false);
             }
         }
 
-        n = *core::ptr::addr_of!(N);
-
         // --- app frames --------------------------------------------------
-        let focused = if n > 0 { n - 1 } else { 0 };
-        for i in 0..n {
-            let (kind, wx, wy, w, h) = {
-                let wp = &*wins.add(i);
-                (wp.kind, wp.x, wp.y, wp.w, wp.h)
+        // Snapshot the initial window set; apps may open/raise windows while
+        // running (e.g. File Manager launching Ted inside Terminal).
+        let initial_n = *core::ptr::addr_of!(N);
+        let mut kinds = [Kind::Terminal; MAX_WINDOWS];
+        for i in 0..initial_n {
+            kinds[i] = (*wins.add(i)).kind;
+        }
+        for k in 0..initial_n {
+            let kind = kinds[k];
+            let idx = match find_kind(kind) {
+                Some(i) => i,
+                None => continue,
             };
-            let is_focus = n > 0 && i == focused && !drag;
+            let wp = *wins.add(idx);
+            let n_now = *core::ptr::addr_of!(N);
+            let is_focus = n_now > 0 && idx == n_now - 1;
+            let input_ok = is_focus && !drag && !resizing;
             let a = api(kind);
-            let click = if is_focus && pressed {
-                mev.map(|m| {
-                    (
-                        m.x as isize - wx,
-                        m.y as isize - (wy + ch),
-                    )
+            let click = if input_ok && pressed {
+                mev.and_then(|m| {
+                    let dx = m.x as isize - wp.x;
+                    let dy = m.y as isize - (wp.y + bar);
+                    if dx >= 0 && dy >= 0 && dx < wp.w && dy < wp.h {
+                        Some((dx as usize, dy as usize))
+                    } else {
+                        None
+                    }
                 })
-                .filter(|(dx, dy)| *dx >= 0 && *dy >= 0)
-                .map(|(dx, dy)| ((dx / cw) as usize, (dy / ch) as usize))
-                .filter(|(c, r)| *c < w && *r < h)
             } else {
                 None
             };
-            term::begin_target((a.target)(), w, h);
-            let keep = (a.frame)(is_focus, if is_focus { key } else { None }, click);
-            term::end_target();
+            gfx::begin((a.surface)(), wp.w as usize, wp.h as usize);
+            let keep = (a.frame)(is_focus, if input_ok { key } else { None }, click);
+            gfx::end();
             if !keep {
-                close(i);
-                break; // restart frame logic next tick (simple)
-            } else {
-                let wp = &mut *wins.add(i);
-                wp.changed = true;
+                if let Some(i) = find_kind(kind) {
+                    close(i);
+                }
+            } else if let Some(i) = find_kind(kind) {
+                (*wins.add(i)).changed = true;
             }
         }
 
-        // --- composite ----------------------------------------------------
-        n = *core::ptr::addr_of!(N);
-        // Update panel bar and fill only desktop pixels not covered by any
-        // window so windows are never wiped to white before being redrawn.
-        draw_panel();
-        fill_uncovered_desktop(wins, n);
-        // Draw each window client area below its one-cell title bar (bottom
-        // to top, painter's algorithm).
+        // --- composite ---------------------------------------------------
+        let n = *core::ptr::addr_of!(N);
+        fb::begin_frame();
+        draw_desktop_base();
         for i in 0..n {
-            let (kind, x, y, w, h) = {
-                let wp = &*wins.add(i);
-                (wp.kind, wp.x, wp.y, wp.w, wp.h)
-            };
-            draw_window_to_fb(x, y + ch, (api(kind).buffer)(), w, h);
-        }
-        // Title bars sit at y..y+ch, directly above each client area.
-        for i in 0..n {
-            let (kind, x, y, w) = {
-                let wp = &*wins.add(i);
-                (wp.kind, wp.x, wp.y, wp.w)
-            };
-            draw_title_to_fb(kind, x, y, w, i == n.saturating_sub(1));
+            let wp = *wins.add(i);
+            draw_window(&wp, i == n - 1);
         }
         mouse::draw_cursor();
+        fb::present();
     }
 }

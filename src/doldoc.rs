@@ -165,7 +165,7 @@ fn handle_tag(
         let flags = &cmd[2..];
         let content = strip_quotes(arg);
         if flags.contains("+CX") || flags.contains("+cx") {
-            let width = crate::term::COLS;
+            let width = crate::term::active_cols();
             let len = content.len();
             let pad = if len < width { (width - len) / 2 } else { 0 };
             for _ in 0..pad {
@@ -176,7 +176,7 @@ fn handle_tag(
             }
             crate::term::newline();
         } else if flags.contains("+RD") || flags.contains("+rd") {
-            let width = crate::term::COLS;
+            let width = crate::term::active_cols();
             let len = content.len();
             let pad = if len < width { width - len } else { 0 };
             for _ in 0..pad {

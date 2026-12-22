@@ -1,90 +1,418 @@
-//! Terminal window: a REPL running inside a movable WM window.
+//! Terminal window: a REPL running inside a resizable pixel WM window.
+//!
+//! The window surface is an 8-bit palette pixel buffer owned by the WM. The
+//! terminal itself keeps a text model (characters with fg/bg colors plus
+//! scrollback history) sized dynamically from the current surface pixels and
+//! font metrics, then renders that model into the pixel surface when dirty.
 
 use crate::keyboard::Key;
 use crate::shell;
-use crate::term::{self, Cell};
+use crate::term;
 use crate::vfs;
+use crate::{fb, gfx};
 
-pub const W: usize = 76;
-pub const H: usize = 22;
-const HISTORY: usize = 128;
+const MAX_COLS: usize = 256;
+const MAX_ROWS: usize = 128;
+const HISTORY: usize = 256;
 
-static mut BUF: [Cell; W * H] = [Cell {
-    ch: b' ',
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TCell {
+    ch: u8,
+    fg: u8,
+    bg: u8,
+    _pad: u8,
+}
+
+const fn blank() -> TCell {
+    TCell {
+        ch: b' ',
+        fg: term::LIGHT_GRAY,
+        bg: term::BLACK,
+        _pad: 0,
+    }
+}
+
+#[inline]
+fn live_ptr() -> *mut TCell {
+    crate::wm::TERM_TEXT_ADDR as *mut TCell
+}
+
+#[inline]
+fn hist_ptr() -> *mut TCell {
+    crate::wm::TERM_HIST_ADDR as *mut TCell
+}
+
+pub fn win_surface() -> *mut u8 {
+    crate::wm::SURF_TERM_ADDR as *mut u8
+}
+
+pub fn win_size() -> (usize, usize) {
+    // Preferred pixel size; the WM clamps it to the available desktop.
+    (84 * fb::font_w(), 24 * fb::font_h())
+}
+
+struct Console {
+    cols: usize,
+    rows: usize,
+    cx: usize,
+    cy: usize,
+    fg: u8,
+    bg: u8,
+}
+
+static mut CON: Console = Console {
+    cols: 0,
+    rows: 0,
+    cx: 0,
+    cy: 0,
     fg: term::LIGHT_GRAY,
     bg: term::BLACK,
-}; W * H];
+};
 
-static mut VIEW: [Cell; W * H] = [Cell { ch: b' ', fg: term::LIGHT_GRAY, bg: term::BLACK }; W * H];
-static mut HIST: [[Cell; W]; HISTORY] = [[Cell { ch: b' ', fg: term::LIGHT_GRAY, bg: term::BLACK }; W]; HISTORY];
 static mut HIST_HEAD: usize = 0;
 static mut HIST_LEN: usize = 0;
 static mut VIEW_OFFSET: usize = 0;
+static mut DIRTY: bool = true;
+static mut SURF_W: usize = 0;
+static mut SURF_H: usize = 0;
 
-pub fn capture_scrolled_line(ptr: *mut Cell) {
+pub fn mark_dirty() {
     unsafe {
-        if ptr != core::ptr::addr_of_mut!(BUF) as *mut Cell { return; }
+        core::ptr::addr_of_mut!(DIRTY).write(true);
+    }
+}
+
+// --- terminal text model (console backend used by term::...) ----------------
+
+pub fn con_cols() -> usize {
+    unsafe { (*core::ptr::addr_of!(CON)).cols.max(1) }
+}
+
+pub fn con_rows() -> usize {
+    unsafe { (*core::ptr::addr_of!(CON)).rows.max(1) }
+}
+
+pub fn con_set_cursor(x: usize, y: usize) {
+    unsafe {
+        let c = &mut *core::ptr::addr_of_mut!(CON);
+        c.cx = x.min(c.cols.saturating_sub(1));
+        c.cy = y.min(c.rows.saturating_sub(1));
+    }
+}
+
+pub fn con_cursor() -> (usize, usize) {
+    unsafe {
+        let c = &*core::ptr::addr_of!(CON);
+        (c.cx, c.cy)
+    }
+}
+
+pub fn con_set_colors(fg: u8, bg: u8) {
+    unsafe {
+        let c = &mut *core::ptr::addr_of_mut!(CON);
+        c.fg = fg;
+        c.bg = bg;
+    }
+}
+
+pub fn con_set_fg(fg: u8) {
+    unsafe {
+        (*core::ptr::addr_of_mut!(CON)).fg = fg;
+    }
+}
+
+pub fn con_set_bg(bg: u8) {
+    unsafe {
+        (*core::ptr::addr_of_mut!(CON)).bg = bg;
+    }
+}
+
+pub fn con_colors() -> (u8, u8) {
+    unsafe {
+        let c = &*core::ptr::addr_of!(CON);
+        (c.fg, c.bg)
+    }
+}
+
+pub fn con_put_at(x: usize, y: usize, ch: u8, fg: u8, bg: u8) {
+    unsafe {
+        let c = &*core::ptr::addr_of!(CON);
+        if x < c.cols && y < c.rows {
+            *live_ptr().add(y * MAX_COLS + x) = TCell { ch, fg, bg, _pad: 0 };
+            mark_dirty();
+        }
+    }
+}
+
+fn capture_row(row: usize) {
+    unsafe {
+        let c = &*core::ptr::addr_of!(CON);
+        if c.cols == 0 || c.rows == 0 {
+            return;
+        }
         let head = *core::ptr::addr_of!(HIST_HEAD);
-        core::ptr::copy_nonoverlapping(ptr, (*core::ptr::addr_of_mut!(HIST)).as_mut_ptr().add(head).cast::<Cell>(), W);
+        let dst = hist_ptr().add(head * MAX_COLS);
+        let src = live_ptr().add(row * MAX_COLS);
+        for col in 0..MAX_COLS {
+            *dst.add(col) = if col < c.cols { *src.add(col) } else { blank() };
+        }
         core::ptr::addr_of_mut!(HIST_HEAD).write((head + 1) % HISTORY);
         let len = *core::ptr::addr_of!(HIST_LEN);
         core::ptr::addr_of_mut!(HIST_LEN).write((len + 1).min(HISTORY));
     }
 }
 
-pub fn win_target_buffer() -> *mut Cell { core::ptr::addr_of_mut!(BUF) as *mut Cell }
-
-/// Open (or focus) the Terminal window and launch Ted inside it.
-pub fn open_editor(path: &str) {
-    crate::wm::open(crate::wm::Kind::Terminal);
+fn scroll_up() {
     unsafe {
-        core::ptr::addr_of_mut!(VIEW_OFFSET).write(0);
-    }
-    term::begin_target(win_target_buffer(), W, H);
-    crate::editor::open(path);
-    term::end_target();
-}
-
-pub fn scroll_wheel(delta: i8) {
-    unsafe {
-        let off = *core::ptr::addr_of!(VIEW_OFFSET);
-        let len = *core::ptr::addr_of!(HIST_LEN);
-        // Traditional scroll direction: wheel down (delta > 0) moves the
-        // view down (newer lines), wheel up (delta < 0) moves up (older).
-        let next = if delta > 0 {
-            off.saturating_sub((delta as usize) * 3)
-        } else {
-            off.saturating_add((delta.unsigned_abs() as usize) * 3).min(len)
-        };
-        core::ptr::addr_of_mut!(VIEW_OFFSET).write(next);
-        refresh_view();
+        let c = &*core::ptr::addr_of!(CON);
+        if c.rows == 0 || c.cols == 0 {
+            return;
+        }
+        capture_row(0);
+        let live = live_ptr();
+        for row in 0..c.rows - 1 {
+            let src = live.add((row + 1) * MAX_COLS);
+            let dst = live.add(row * MAX_COLS);
+            for col in 0..MAX_COLS {
+                *dst.add(col) = *src.add(col);
+            }
+        }
+        let last = live.add((c.rows - 1) * MAX_COLS);
+        for col in 0..MAX_COLS {
+            *last.add(col) = blank();
+        }
+        let cm = &mut *core::ptr::addr_of_mut!(CON);
+        cm.cy = cm.rows - 1;
+        cm.cx = 0;
+        mark_dirty();
     }
 }
 
-unsafe fn refresh_view() {
-    let off = *core::ptr::addr_of!(VIEW_OFFSET);
-    let len = *core::ptr::addr_of!(HIST_LEN);
-    let head = *core::ptr::addr_of!(HIST_HEAD);
-    let hist = core::ptr::addr_of!(HIST);
-    let view = core::ptr::addr_of_mut!(VIEW) as *mut Cell;
-    let live = core::ptr::addr_of!(BUF) as *const Cell;
-    let available = len.min(HISTORY);
-    let first = available.saturating_sub(off);
-    for row in 0..H {
-        let logical = first + row;
-        if logical < available {
-            let idx = (head + HISTORY - available + logical) % HISTORY;
-            core::ptr::copy_nonoverlapping((*hist)[idx].as_ptr(), view.add(row * W), W);
-        } else {
-            let live_row = logical - available;
-            if live_row < H {
-                core::ptr::copy_nonoverlapping(live.add(live_row * W), view.add(row * W), W);
-            } else {
-                for col in 0..W { *view.add(row * W + col) = Cell { ch:b' ', fg:term::LIGHT_GRAY, bg:term::BLACK }; }
+fn newline_inner() {
+    unsafe {
+        let scroll;
+        {
+            let c = &mut *core::ptr::addr_of_mut!(CON);
+            c.cx = 0;
+            scroll = c.cy + 1 >= c.rows;
+            if !scroll {
+                c.cy += 1;
+            }
+        }
+        if scroll {
+            // scroll_up already placed cursor on the last row.
+            scroll_up();
+        }
+        let c = &mut *core::ptr::addr_of_mut!(CON);
+        if c.cy >= c.rows {
+            c.cy = c.rows.saturating_sub(1);
+        }
+    }
+}
+
+pub fn con_newline() {
+    newline_inner();
+}
+
+pub fn con_backspace(fg: u8, bg: u8) {
+    unsafe {
+        let c = &mut *core::ptr::addr_of_mut!(CON);
+        if c.cx > 0 {
+            c.cx -= 1;
+            let x = c.cx;
+            let y = c.cy;
+            *live_ptr().add(y * MAX_COLS + x) = TCell { ch: b' ', fg, bg, _pad: 0 };
+            mark_dirty();
+        }
+    }
+}
+
+pub fn con_put_char_colored(ch: u8, fg: u8, bg: u8) {
+    unsafe {
+        let c = &mut *core::ptr::addr_of_mut!(CON);
+        c.fg = fg;
+        c.bg = bg;
+        if c.cols == 0 || c.rows == 0 {
+            return;
+        }
+        match ch {
+            b'\n' => newline_inner(),
+            b'\r' => c.cx = 0,
+            b'\t' => {
+                for _ in 0..4 {
+                    con_put_char_colored(b' ', fg, bg);
+                }
+            }
+            8 => con_backspace(fg, bg),
+            _ => {
+                let x = c.cx;
+                let y = c.cy;
+                *live_ptr().add(y * MAX_COLS + x) = TCell { ch, fg, bg, _pad: 0 };
+                mark_dirty();
+                let nx = x + 1;
+                if nx >= c.cols {
+                    newline_inner();
+                } else {
+                    c.cx = nx;
+                }
             }
         }
     }
 }
+
+pub fn con_scroll() {
+    scroll_up();
+}
+
+pub fn con_clear() {
+    unsafe {
+        let c = &mut *core::ptr::addr_of_mut!(CON);
+        let b = blank();
+        let live = live_ptr();
+        for row in 0..c.rows {
+            let base = live.add(row * MAX_COLS);
+            for col in 0..MAX_COLS {
+                *base.add(col) = b;
+            }
+        }
+        c.cx = 0;
+        c.cy = 0;
+        c.fg = term::LIGHT_GRAY;
+        c.bg = term::BLACK;
+        mark_dirty();
+    }
+}
+
+// --- geometry / rendering ----------------------------------------------------
+
+fn sync_geometry() -> bool {
+    unsafe {
+        let sw = gfx::width();
+        let sh = gfx::height();
+        if sw == 0 || sh == 0 {
+            return false;
+        }
+        core::ptr::addr_of_mut!(SURF_W).write(sw);
+        core::ptr::addr_of_mut!(SURF_H).write(sh);
+        let fw = fb::font_w().max(1);
+        let fh = fb::font_h().max(1);
+        let new_cols = (sw / fw).clamp(1, MAX_COLS);
+        let new_rows = (sh / fh).clamp(1, MAX_ROWS);
+        let c = &mut *core::ptr::addr_of_mut!(CON);
+        if new_cols == c.cols && new_rows == c.rows {
+            return false;
+        }
+        let old_cols = c.cols;
+        let old_rows = c.rows;
+        let live = live_ptr();
+        for r in 0..new_rows {
+            for col in 0..new_cols {
+                let cell = if r < old_rows && col < old_cols {
+                    *live.add(r * MAX_COLS + col)
+                } else {
+                    blank()
+                };
+                *live.add(r * MAX_COLS + col) = cell;
+            }
+        }
+        c.cols = new_cols;
+        c.rows = new_rows;
+        c.cx = c.cx.min(new_cols.saturating_sub(1));
+        c.cy = c.cy.min(new_rows.saturating_sub(1));
+        core::ptr::addr_of_mut!(DIRTY).write(true);
+        true
+    }
+}
+
+fn reset_geometry() {
+    unsafe {
+        let sw = gfx::width().max(1);
+        let sh = gfx::height().max(1);
+        core::ptr::addr_of_mut!(SURF_W).write(sw);
+        core::ptr::addr_of_mut!(SURF_H).write(sh);
+        let fw = fb::font_w().max(1);
+        let fh = fb::font_h().max(1);
+        let cols = (sw / fw).clamp(1, MAX_COLS);
+        let rows = (sh / fh).clamp(1, MAX_ROWS);
+        let c = &mut *core::ptr::addr_of_mut!(CON);
+        c.cols = cols;
+        c.rows = rows;
+        c.cx = 0;
+        c.cy = 0;
+        c.fg = term::LIGHT_GRAY;
+        c.bg = term::BLACK;
+        let live = live_ptr();
+        for r in 0..rows {
+            let base = live.add(r * MAX_COLS);
+            for col in 0..MAX_COLS {
+                *base.add(col) = blank();
+            }
+        }
+    }
+}
+
+fn render_model() {
+    unsafe {
+        let sw = gfx::width();
+        let sh = gfx::height();
+        if sw == 0 || sh == 0 {
+            return;
+        }
+        let fw = fb::font_w().max(1);
+        let fh = fb::font_h().max(1);
+        let c = &*core::ptr::addr_of!(CON);
+        let cols = c.cols.min((sw / fw).max(1));
+        let rows = c.rows.min((sh / fh).max(1));
+        gfx::clear(term::BLACK);
+
+        let avail = (*core::ptr::addr_of!(HIST_LEN)).min(HISTORY);
+        let off = (*core::ptr::addr_of!(VIEW_OFFSET)).min(avail);
+        let first = avail.saturating_sub(off);
+        let head = *core::ptr::addr_of!(HIST_HEAD);
+        let live = live_ptr();
+        let hist = hist_ptr();
+        let fixed_blank = blank();
+
+        for row in 0..rows {
+            let logical = first + row;
+            let row_src: *const TCell = if logical < avail {
+                let idx = (head + HISTORY - avail + logical) % HISTORY;
+                hist.add(idx * MAX_COLS)
+            } else {
+                let live_row = logical - avail;
+                if live_row < c.rows {
+                    live.add(live_row * MAX_COLS)
+                } else {
+                    &fixed_blank as *const TCell
+                }
+            };
+            let py = row * fh;
+            for col in 0..cols {
+                let cell = *row_src.add(col);
+                if cell.bg != term::BLACK {
+                    gfx::fill_rect(col * fw, py, fw, fh, cell.bg);
+                }
+                if cell.ch != b' ' {
+                    gfx::draw_char(col * fw, py, cell.ch, cell.fg, cell.bg);
+                } else if cell.bg == term::BLACK {
+                    // already cleared to black
+                }
+            }
+        }
+        core::ptr::addr_of_mut!(DIRTY).write(false);
+    }
+}
+
+pub fn render_if_dirty() {
+    unsafe {
+        if *core::ptr::addr_of!(DIRTY) {
+            render_model();
+        }
+    }
+}
+
+// --- terminal window state ---------------------------------------------------
 
 struct State {
     input: [u8; shell::MAX_LINE],
@@ -94,6 +422,7 @@ struct State {
     on: bool,
     last_blink: u64,
     ready: bool,
+    last_focused: bool,
 }
 
 static mut ST: State = State {
@@ -104,30 +433,8 @@ static mut ST: State = State {
     on: true,
     last_blink: 0,
     ready: false,
+    last_focused: false,
 };
-
-pub fn win_size() -> (usize, usize) {
-    (W, H)
-}
-
-pub fn win_buffer() -> *mut Cell {
-    unsafe { refresh_view(); }
-    core::ptr::addr_of_mut!(VIEW) as *mut Cell
-}
-
-
-fn fill_bg() {
-    unsafe {
-        let buf = win_target_buffer();
-        for i in 0..W * H {
-            *buf.add(i) = Cell {
-                ch: b' ',
-                fg: term::LIGHT_GRAY,
-                bg: term::BLACK,
-            };
-        }
-    }
-}
 
 fn prompt() {
     term::set_tgt_colors(term::LIGHT_GREEN, term::BLACK);
@@ -137,9 +444,102 @@ fn prompt() {
     term::set_tgt_colors(term::LIGHT_GRAY, term::BLACK);
 }
 
+fn fill_bg() {
+    con_clear();
+}
+
+fn input_capacity(st: &State) -> usize {
+    let cols = con_cols();
+    let start = st.cx.min(cols.saturating_sub(1));
+    cols.saturating_sub(start).saturating_sub(1)
+}
+
+fn input_cursor(st: &State) -> (usize, usize) {
+    let cols = con_cols();
+    let start = st.cx.min(cols.saturating_sub(1));
+    let shown = st.len.min(input_capacity(st));
+    let x = (start + shown).min(cols.saturating_sub(1));
+    (x, st.cy.min(con_rows().saturating_sub(1)))
+}
+
+fn redraw_input(st: &mut State) {
+    let cols = con_cols();
+    let rows = con_rows();
+    if st.cy >= rows {
+        st.cy = rows.saturating_sub(1);
+    }
+    if st.cx >= cols {
+        st.cx = cols.saturating_sub(1);
+    }
+    let cap = input_capacity(st);
+    let start = st.len.saturating_sub(cap);
+    term::set_tgt_cursor(st.cx, st.cy);
+    term::set_tgt_colors(term::LIGHT_GRAY, term::BLACK);
+    for &b in &st.input[start..st.len] {
+        term::put_char(b);
+    }
+    let (ex, ey) = term::tgt_cursor();
+    if ey == st.cy {
+        for x in ex..cols {
+            term::put_at_colored(x, st.cy, b' ', term::LIGHT_GRAY, term::BLACK);
+        }
+    }
+    let (cx, cy) = input_cursor(st);
+    term::set_tgt_cursor(cx, cy);
+}
+
+fn draw_input_cursor(st: &State, focused: bool, lit: bool) {
+    let (cx, cy) = input_cursor(st);
+    let ch = if lit { 0xdb } else { b' ' };
+    term::put_at_colored(cx, cy, ch, term::LIGHT_GRAY, term::BLACK);
+    let _ = (st, focused);
+}
+
+/// Open (or focus) the Terminal window and launch Ted inside it.
+pub fn open_editor(path: &str) {
+    crate::wm::open(crate::wm::Kind::Terminal);
+    let saved = gfx::save();
+    unsafe {
+        let w = (*core::ptr::addr_of!(SURF_W)).max(1);
+        let h = (*core::ptr::addr_of!(SURF_H)).max(1);
+        gfx::begin(win_surface(), w, h);
+    }
+    term::begin_console();
+    unsafe {
+        core::ptr::addr_of_mut!(VIEW_OFFSET).write(0);
+    }
+    let resized = sync_geometry();
+    if resized {
+        unsafe {
+            let st = &mut *core::ptr::addr_of_mut!(ST);
+            st.cx = st.cx.min(con_cols().saturating_sub(1));
+            st.cy = st.cy.min(con_rows().saturating_sub(1));
+        }
+    }
+    crate::editor::open(path);
+    mark_dirty();
+    render_if_dirty();
+    term::end_console();
+    gfx::restore(saved);
+}
+
+pub fn scroll_wheel(delta: i8) {
+    unsafe {
+        let off = *core::ptr::addr_of!(VIEW_OFFSET);
+        let len = *core::ptr::addr_of!(HIST_LEN);
+        let next = if delta > 0 {
+            off.saturating_sub((delta as usize) * 3)
+        } else {
+            off.saturating_add((delta.unsigned_abs() as usize) * 3).min(len)
+        };
+        core::ptr::addr_of_mut!(VIEW_OFFSET).write(next);
+        mark_dirty();
+    }
+}
+
 pub fn win_open() {
     crate::editor::close();
-    fill_bg();
+    reset_geometry();
     unsafe {
         core::ptr::addr_of_mut!(HIST_HEAD).write(0);
         core::ptr::addr_of_mut!(HIST_LEN).write(0);
@@ -152,43 +552,59 @@ pub fn win_open() {
         (*st).on = true;
         (*st).last_blink = shell::now();
         (*st).ready = true;
-        // banner
-        term::set_tgt_colors(term::YELLOW, term::BLACK);
-        term::print_str("TempleRust Terminal");
-        term::set_tgt_colors(term::DARK_GRAY, term::BLACK);
-        term::print_str("  -  type Help; for commands\n\n");
-        prompt();
-        let (cx, cy) = term::tgt_cursor();
-        (*st).cx = cx;
-        (*st).cy = cy;
+        (*st).last_focused = false;
     }
+    term::begin_console();
+    term::set_tgt_colors(term::YELLOW, term::BLACK);
+    term::print_str("TempleRust Terminal");
+    term::set_tgt_colors(term::DARK_GRAY, term::BLACK);
+    term::print_str("  -  type Help; for commands\n\n");
+    prompt();
+    let (cx, cy) = term::tgt_cursor();
+    unsafe {
+        let st = &mut *core::ptr::addr_of_mut!(ST);
+        st.cx = cx;
+        st.cy = cy;
+    }
+    mark_dirty();
+    render_if_dirty();
+    term::end_console();
 }
 
 fn is_fullscreen_cmd(line: &[u8]) -> bool {
-    // trim and strip trailing semicolon
     let mut s = line;
-    while let Some((&b' ', rest)) = s.split_first() { s = rest; }
-    while let Some((&b, rest)) = s.split_last() { if b == b';' || b == b' ' { s = rest; } else { break; } }
-    // command token
+    while let Some((&b' ', rest)) = s.split_first() {
+        s = rest;
+    }
+    while let Some((&b, rest)) = s.split_last() {
+        if b == b';' || b == b' ' {
+            s = rest;
+        } else {
+            break;
+        }
+    }
     let end = s.iter().position(|&b| b == b' ' || b == b'(').unwrap_or(s.len());
     let cmd = &s[..end];
     fn eq(a: &[u8], b: &[u8]) -> bool {
-        a.len() == b.len() && a.iter().zip(b).all(|(x,y)| x.to_ascii_lowercase()==y.to_ascii_lowercase())
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_ascii_lowercase() == y.to_ascii_lowercase())
     }
-    eq(cmd, b"snake") || eq(cmd, b"life") || eq(cmd, b"lines") || eq(cmd, b"graphics")
+    eq(cmd, b"snake")
+        || eq(cmd, b"life")
+        || eq(cmd, b"lines")
+        || eq(cmd, b"graphics")
         || eq(cmd, b"bench")
 }
 
 fn run_fullscreen(st: &mut State, cmd: &[u8]) {
-    // leave window buffer / compositor context, run on real screen
-    term::end_target();
+    term::end_console();
     crate::wm::reset_desktop();
     crate::shell::execute(cmd);
-    // restore desktop for compositor and terminal buffer
     crate::wm::reset_desktop();
-    term::begin_target(win_target_buffer(), W, H);
+    term::begin_console();
     fill_bg();
-    unsafe { core::ptr::addr_of_mut!(VIEW_OFFSET).write(0); }
+    unsafe {
+        core::ptr::addr_of_mut!(VIEW_OFFSET).write(0);
+    }
     term::set_tgt_cursor(0, 0);
     prompt();
     let (cx, cy) = term::tgt_cursor();
@@ -196,35 +612,35 @@ fn run_fullscreen(st: &mut State, cmd: &[u8]) {
     st.cy = cy;
     st.len = 0;
     st.on = true;
-    st.last_blink = crate::shell::now();
-}
-fn redraw_input(st: &mut State) {
-    // cursor is positioned after prompt; caller manages cx/cy context
-    // clear from current cx to end of line in buffer, print input
-    let (cx, cy) = (st.cx, st.cy);
-    term::set_tgt_cursor(cx, cy);
-    term::set_tgt_colors(term::LIGHT_GRAY, term::BLACK);
-    for &b in &st.input[..st.len] {
-        term::put_char(b);
-    }
-    // clear rest of line
-    let (ex, _) = term::tgt_cursor();
-    for x in ex..W {
-        term::put_at_colored(x, cy, b' ', term::LIGHT_GRAY, term::BLACK);
-    }
-    term::set_tgt_cursor(ex, cy);
+    st.last_blink = shell::now();
+    st.last_focused = false;
+    mark_dirty();
 }
 
 pub fn win_frame(focused: bool, key: Option<Key>, _click: Option<(usize, usize)>) -> bool {
     unsafe {
+        let resized = sync_geometry();
+        term::begin_console();
+
         let st = &mut *core::ptr::addr_of_mut!(ST);
         if !st.ready {
+            term::end_console();
             return false;
         }
         let mut changed = false;
 
+        if resized {
+            st.cx = st.cx.min(con_cols().saturating_sub(1));
+            st.cy = st.cy.min(con_rows().saturating_sub(1));
+            mark_dirty();
+            changed = true;
+        }
+
         // If Ted is running inside the terminal, route keystrokes to it.
         if crate::editor::is_active() {
+            if resized {
+                crate::editor::refresh();
+            }
             if focused {
                 if let Some(k) = key {
                     core::ptr::addr_of_mut!(VIEW_OFFSET).write(0);
@@ -243,13 +659,17 @@ pub fn win_frame(focused: bool, key: Option<Key>, _click: Option<(usize, usize)>
                     changed = true;
                 }
             }
-            let _ = changed;
-            return true; // keep window open while Ted is active
+            if changed {
+                mark_dirty();
+            }
+            render_if_dirty();
+            term::end_console();
+            return true;
         }
 
-        // restore cursor context for this buffer
-        term::set_tgt_cursor(st.cx, st.cy);
-        term::set_tgt_colors(term::LIGHT_GRAY, term::BLACK);
+        if changed {
+            redraw_input(st);
+        }
 
         if focused {
             if let Some(key) = key {
@@ -260,7 +680,6 @@ pub fn win_frame(focused: bool, key: Option<Key>, _click: Option<(usize, usize)>
                             st.input[st.len] = c;
                             st.len += 1;
                             redraw_input(st);
-                            term::set_tgt_cursor(st.cx + st.len, st.cy);
                             changed = true;
                         }
                     }
@@ -269,21 +688,14 @@ pub fn win_frame(focused: bool, key: Option<Key>, _click: Option<(usize, usize)>
                             core::ptr::addr_of_mut!(VIEW_OFFSET).write(0);
                             st.len -= 1;
                             redraw_input(st);
-                            term::set_tgt_cursor(st.cx + st.len, st.cy);
                             changed = true;
                         }
                     }
                     Key::Enter => {
                         core::ptr::addr_of_mut!(VIEW_OFFSET).write(0);
-                        // erase visible cursor
-                        term::put_at_colored(
-                            st.cx + st.len,
-                            st.cy,
-                            b' ',
-                            term::LIGHT_GRAY,
-                            term::BLACK,
-                        );
-                        term::set_tgt_cursor(st.cx + st.len, st.cy);
+                        let (ccx, ccy) = input_cursor(st);
+                        term::set_tgt_cursor(ccx, ccy);
+                        term::put_at_colored(ccx, ccy, b' ', term::LIGHT_GRAY, term::BLACK);
                         term::print_str("\n");
                         shell::set_hist_view(-1);
                         if st.len > 0 {
@@ -299,13 +711,14 @@ pub fn win_frame(focused: bool, key: Option<Key>, _click: Option<(usize, usize)>
                             st.len = 0;
                             shell::execute(&cmd[..n]);
                             if crate::editor::is_active() {
-                                // Ted now owns the terminal buffer until exit.
                                 core::ptr::addr_of_mut!(VIEW_OFFSET).write(0);
                                 st.on = true;
                                 st.last_blink = shell::now();
+                                mark_dirty();
+                                render_if_dirty();
+                                term::end_console();
                                 return true;
                             }
-                            // after execute (may have run nested WM loops), repaint prompt
                             term::set_tgt_colors(term::LIGHT_GRAY, term::BLACK);
                             prompt();
                             let (cx, cy) = term::tgt_cursor();
@@ -334,8 +747,8 @@ pub fn win_frame(focused: bool, key: Option<Key>, _click: Option<(usize, usize)>
                                 let l = row.len().min(st.input.len());
                                 st.input[..l].copy_from_slice(&row[..l]);
                                 st.len = l;
+                                core::ptr::addr_of_mut!(VIEW_OFFSET).write(0);
                                 redraw_input(st);
-                                term::set_tgt_cursor(st.cx + st.len, st.cy);
                                 changed = true;
                             }
                         }
@@ -358,8 +771,8 @@ pub fn win_frame(focused: bool, key: Option<Key>, _click: Option<(usize, usize)>
                                 st.input[..l].copy_from_slice(&d[..l]);
                                 st.len = l;
                             }
+                            core::ptr::addr_of_mut!(VIEW_OFFSET).write(0);
                             redraw_input(st);
-                            term::set_tgt_cursor(st.cx + st.len, st.cy);
                             changed = true;
                         }
                     }
@@ -372,12 +785,12 @@ pub fn win_frame(focused: bool, key: Option<Key>, _click: Option<(usize, usize)>
                         st.cx = cx;
                         st.cy = cy;
                         redraw_input(st);
-                        term::set_tgt_cursor(cx + st.len, cy);
                         changed = true;
                     }
                     Key::Ctrl(b'c') => {
                         core::ptr::addr_of_mut!(VIEW_OFFSET).write(0);
-                        term::set_tgt_cursor(st.cx + st.len, st.cy);
+                        let (ccx, ccy) = input_cursor(st);
+                        term::set_tgt_cursor(ccx, ccy);
                         term::print_str("^C\n");
                         st.len = 0;
                         shell::set_hist_view(-1);
@@ -385,6 +798,8 @@ pub fn win_frame(focused: bool, key: Option<Key>, _click: Option<(usize, usize)>
                         let (cx, cy) = term::tgt_cursor();
                         st.cx = cx;
                         st.cy = cy;
+                        st.on = true;
+                        st.last_blink = shell::now();
                         changed = true;
                     }
                     _ => {}
@@ -394,23 +809,26 @@ pub fn win_frame(focused: bool, key: Option<Key>, _click: Option<(usize, usize)>
             }
         }
 
-        // cursor blink (draw into buffer)
+        // cursor blink
         let t = shell::now();
         if t.wrapping_sub(st.last_blink) > shell::tsc_per_ms() * 450 {
             st.last_blink = t;
             st.on = !st.on;
             changed = true;
         }
-        let cpos = st.cx + st.len;
-        if cpos < W {
-            if st.on && focused {
-                term::put_at_colored(cpos, st.cy, 0xdb, term::LIGHT_GRAY, term::BLACK);
-            } else {
-                term::put_at_colored(cpos, st.cy, b' ', term::LIGHT_GRAY, term::BLACK);
-            }
+        if st.last_focused != focused {
+            st.last_focused = focused;
             changed = true;
         }
+        if changed || key.is_some() {
+            let (ccx, ccy) = input_cursor(st);
+            term::set_tgt_cursor(ccx, ccy);
+            draw_input_cursor(st, focused, st.on && focused);
+            mark_dirty();
+        }
 
-        changed
+        render_if_dirty();
+        term::end_console();
+        true
     }
 }

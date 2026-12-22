@@ -833,15 +833,20 @@ const LIFE_H: usize = 25;
 pub fn demo_life() {
     term::clear();
     term::draw_text_at_colored(1, 0, "[ Conway's Game of Life - TempleOS ]", term::YELLOW, term::BROWN);
-    term::draw_text_at_colored(1, term::APP_STATUS_ROW, "<SPACE>: Step   <R>: Randomize   <Q>: Exit", term::WHITE, term::DARK_GRAY);
+    term::draw_text_at_colored(1, term::app_status_row(), "<SPACE>: Step   <R>: Randomize   <Q>: Exit", term::WHITE, term::DARK_GRAY);
 
+    let gw = term::cols().saturating_sub(2).min(LIFE_W);
+    let gh = term::rows().saturating_sub(4).min(LIFE_H);
+    if gw == 0 || gh == 0 {
+        return;
+    }
     let mut grid = [[false; LIFE_W]; LIFE_H];
     let mut next = [[false; LIFE_W]; LIFE_H];
 
     // Seed with glider and pulsar
     let mut rng = now();
-    for y in 0..LIFE_H {
-        for x in 0..LIFE_W {
+    for y in 0..gh {
+        for x in 0..gw {
             rng ^= rng << 13;
             rng ^= rng >> 7;
             rng ^= rng << 17;
@@ -855,8 +860,8 @@ pub fn demo_life() {
     // Initial full paint; afterwards only cells that changed get redrawn,
     // which turns the per-frame fill_rect+glyph cost from ~2k cells down to
     // whatever the generation actually flipped.
-    for y in 0..LIFE_H {
-        for x in 0..LIFE_W {
+    for y in 0..gh {
+        for x in 0..gw {
             let ch = if grid[y][x] { 0xfe } else { b' ' }; // CP437 solid square
             term::put_at_colored(x + 1, y + 2, ch, fg, bg);
         }
@@ -868,12 +873,12 @@ pub fn demo_life() {
         // Compute next generation. Neighbour wrap-around is done with two
         // branches instead of rem_euclid per neighbour (which lowers to a
         // division -- 9 of them per cell before).
-        for y in 0..LIFE_H {
-            let ym = if y == 0 { LIFE_H - 1 } else { y - 1 };
-            let yp = if y == LIFE_H - 1 { 0 } else { y + 1 };
-            for x in 0..LIFE_W {
-                let xm = if x == 0 { LIFE_W - 1 } else { x - 1 };
-                let xp = if x == LIFE_W - 1 { 0 } else { x + 1 };
+        for y in 0..gh {
+            let ym = if y == 0 { gh - 1 } else { y - 1 };
+            let yp = if y == gh - 1 { 0 } else { y + 1 };
+            for x in 0..gw {
+                let xm = if x == 0 { gw - 1 } else { x - 1 };
+                let xp = if x == gw - 1 { 0 } else { x + 1 };
                 let n = grid[ym][xm] as u8
                     + grid[ym][x] as u8
                     + grid[ym][xp] as u8
@@ -891,8 +896,8 @@ pub fn demo_life() {
         }
 
         // Redraw only the cells that changed state
-        for y in 0..LIFE_H {
-            for x in 0..LIFE_W {
+        for y in 0..gh {
+            for x in 0..gw {
                 if next[y][x] != grid[y][x] {
                     let ch = if next[y][x] { 0xfe } else { b' ' };
                     term::put_at_colored(x + 1, y + 2, ch, fg, bg);
@@ -906,8 +911,8 @@ pub fn demo_life() {
                 Key::Esc | Key::Char(b'q') | Key::Char(b'Q') => break,
                 Key::Char(b' ') => auto = !auto,
                 Key::Char(b'r') | Key::Char(b'R') => {
-                    for y in 0..LIFE_H {
-                        for x in 0..LIFE_W {
+                    for y in 0..gh {
+                        for x in 0..gw {
                             rng ^= rng << 13;
                             rng ^= rng >> 7;
                             rng ^= rng << 17;
@@ -915,8 +920,8 @@ pub fn demo_life() {
                         }
                     }
                     // randomize wipes the screen, so repaint everything
-                    for y in 0..LIFE_H {
-                        for x in 0..LIFE_W {
+                    for y in 0..gh {
+                        for x in 0..gw {
                             let ch = if grid[y][x] { 0xfe } else { b' ' };
                             term::put_at_colored(x + 1, y + 2, ch, fg, bg);
                         }
@@ -942,7 +947,7 @@ pub fn demo_lines() {
     term::clear();
     let bg = term::theme_bg();
     term::draw_text_at_colored(1, 0, "[ TempleOS 16-Color Graphics Demo ]", term::YELLOW, term::BROWN);
-    term::draw_text_at_colored(1, term::APP_STATUS_ROW, "Press any key to return...", term::WHITE, term::DARK_GRAY);
+    term::draw_text_at_colored(1, term::app_status_row(), "Press any key to return...", term::WHITE, term::DARK_GRAY);
 
     let colors = [
         term::BLUE, term::GREEN, term::CYAN, term::RED, term::PURPLE,
@@ -974,9 +979,7 @@ pub fn demo_lines() {
 // --- SNAKE ---
 
 const SX0: usize = 1;
-const SX1: usize = 78;
 const SY0: usize = 3;
-const SY1: usize = 27;
 const MAX_SNAKE: usize = 1024;
 
 static mut SNAKE_X: [u8; MAX_SNAKE] = [0; MAX_SNAKE];
@@ -1020,10 +1023,10 @@ fn draw_num_at(x: usize, y: usize, v: i64, fg: u8, bg: u8) {
     term::draw_text_at_colored(x, y, core::str::from_utf8(&buf[i..]).unwrap_or(""), fg, bg);
 }
 
-fn place_food(len: usize) -> (usize, usize) {
+fn place_food(len: usize, sx1: usize, sy1: usize) -> (usize, usize) {
     loop {
-        let x = SX0 + (rnd() as usize) % (SX1 - SX0 + 1);
-        let y = SY0 + (rnd() as usize) % (SY1 - SY0 + 1);
+        let x = SX0 + (rnd() as usize) % (sx1 - SX0 + 1);
+        let y = SY0 + (rnd() as usize) % (sy1 - SY0 + 1);
         let mut clash = false;
         unsafe {
             for i in 0..len {
@@ -1048,17 +1051,26 @@ pub fn snake() {
     let bg = term::theme_bg();
     let border_fg = term::CYAN;
 
-    for x in 0..term::COLS {
-        term::put_at_colored(x, SY0 - 1, 0xcd, border_fg, bg);
-        term::put_at_colored(x, SY1 + 1, 0xcd, border_fg, bg);
+    let cols = term::cols();
+    let rows = term::rows();
+    if cols < 6 || rows < 8 {
+        term::clear();
+        return;
     }
-    for y in (SY0 - 1)..=(SY1 + 1) {
+    let sx1 = cols.saturating_sub(2).max(SX0);
+    let sy1 = rows.saturating_sub(3).max(SY0);
+
+    for x in 0..cols {
+        term::put_at_colored(x, SY0 - 1, 0xcd, border_fg, bg);
+        term::put_at_colored(x, sy1 + 1, 0xcd, border_fg, bg);
+    }
+    for y in (SY0 - 1)..=(sy1 + 1) {
         term::put_at_colored(0, y, 0xba, border_fg, bg);
-        term::put_at_colored(term::COLS - 1, y, 0xba, border_fg, bg);
+        term::put_at_colored(cols - 1, y, 0xba, border_fg, bg);
     }
 
-    let head_x = 40usize;
-    let head_y = 15usize;
+    let head_x = cols / 2;
+    let head_y = (SY0 + sy1) / 2;
     let mut len = 3usize;
     unsafe {
         for i in 0..len {
@@ -1072,15 +1084,15 @@ pub fn snake() {
         term::put_at_colored(head_x - i, head_y, ch, fg, bg);
     }
 
-    let mut food = place_food(len);
+    let mut food = place_food(len, sx1, sy1);
     term::put_at_colored(food.0, food.1, b'*', term::LIGHT_RED, bg);
 
     let mut dir = Dir::Right;
     let mut pending = Dir::Right;
     let mut score = 0i64;
-    term::draw_text_at_colored(1, term::APP_STATUS_ROW, "SNAKE  score ", term::YELLOW, term::DARK_GRAY);
-    draw_num_at(14, term::APP_STATUS_ROW, score, term::YELLOW, term::DARK_GRAY);
-    term::draw_text_at_colored(20, term::APP_STATUS_ROW, "arrows move, Q quits", term::LIGHT_GRAY, term::DARK_GRAY);
+    term::draw_text_at_colored(1, term::app_status_row(), "SNAKE  score ", term::YELLOW, term::DARK_GRAY);
+    draw_num_at(14, term::app_status_row(), score, term::YELLOW, term::DARK_GRAY);
+    term::draw_text_at_colored(20, term::app_status_row(), "arrows move, Q quits", term::LIGHT_GRAY, term::DARK_GRAY);
 
     loop {
         while let Some(key) = keyboard::poll() {
@@ -1107,7 +1119,7 @@ pub fn snake() {
             Dir::Right => nx += 1,
         }
 
-        if nx < SX0 || nx > SX1 || ny < SY0 || ny > SY1 {
+        if nx < SX0 || nx > sx1 || ny < SY0 || ny > sy1 {
             return game_over(score, false);
         }
         let mut hit = false;
@@ -1156,9 +1168,9 @@ pub fn snake() {
         if ate {
             score += 1;
             sound::beep(800, 30, tsc_per_ms());
-            term::draw_text_at_colored(14, term::APP_STATUS_ROW, "      ", term::YELLOW, term::DARK_GRAY);
-            draw_num_at(14, term::APP_STATUS_ROW, score, term::YELLOW, term::DARK_GRAY);
-            food = place_food(len);
+            term::draw_text_at_colored(14, term::app_status_row(), "      ", term::YELLOW, term::DARK_GRAY);
+            draw_num_at(14, term::app_status_row(), score, term::YELLOW, term::DARK_GRAY);
+            food = place_food(len, sx1, sy1);
             term::put_at_colored(food.0, food.1, b'*', term::LIGHT_RED, bg);
         }
     }
@@ -1166,9 +1178,9 @@ pub fn snake() {
 
 fn game_over(score: i64, quit: bool) {
     sound::beep(200, 200, tsc_per_ms());
-    let y = (term::APP_CONTENT_TOP + term::APP_CONTENT_BOTTOM) / 2;
+    let y = (term::APP_CONTENT_TOP + term::app_content_bottom()) / 2;
     let msg = if quit { "BYE" } else { "GAME OVER" };
-    let x = (term::COLS - msg.len()) / 2;
+    let x = (term::cols().saturating_sub(msg.len())) / 2;
     let bg = term::theme_bg();
     term::draw_text_at_colored(x, y, msg, term::LIGHT_RED, bg);
     term::draw_text_at_colored(x - 3, y + 1, "score", term::theme_fg(), bg);
