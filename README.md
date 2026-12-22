@@ -8,7 +8,7 @@ terminal, DolDoc documents, PC speaker audio, and an in-memory RedSea filesystem
 ## Is it ready for daily driving?
 
 No. See [DAILY_DRIVING_ANALYSIS.md](DAILY_DRIVING_ANALYSIS.md) for a full
-source-code audit and readiness scorecard (~24% across booting, text editing,
+source-code audit and readiness scorecard (~28% across booting, text editing,
 file management, security, networking, hardware compatibility, multitasking,
 and more). TempleRust is a hobby operating system prototype, not a daily-driver
 OS.
