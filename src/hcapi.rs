@@ -1,8 +1,8 @@
 //! The kernel side of the HolyC AOT ABI.
 //!
 //! Anything marked `#[unsafe(link_section = ".hcapi")]` is placed at a fixed
-//! address by linker.ld (0x68000). build.sh collects those symbols with `nm`,
-//! and the host compiler (`hcc/`) resolves bare `Print`, `Snd`, `Snake`, ...
+//! address by linker.ld (0x68000). The in-OS compiler resolves bare `Print`,
+//! `Snd`, `Snake`, ... to these addresses.
 //! calls to them. Just like TempleOS: plain `CALL rel32`, no syscall, no
 //! user/kernel split — an app can touch the framebuffer globals directly.
 
@@ -250,6 +250,33 @@ pub extern "C" fn HC_Fill(x: i64, y: i64, w: i64, h: i64, color: i64) -> i64 {
     }
     fb::fill_rect(x as usize, y as usize, w as usize, h as usize, color as u8);
     0
+}
+
+// --- fixed-address API symbol table for the in-OS compiler ---------------
+
+/// Visit every exported `.hcapi` symbol with its final linked address. The
+/// in-OS HolyC compiler builds its call/static table from these addresses.
+pub fn api_for_each(mut f: impl FnMut(&'static str, u64)) {
+    f("HC_FBADDR", core::ptr::addr_of!(HC_FBADDR) as usize as u64);
+    f("HC_FBW", core::ptr::addr_of!(HC_FBW) as usize as u64);
+    f("HC_FBH", core::ptr::addr_of!(HC_FBH) as usize as u64);
+    f("HC_FBPITCH", core::ptr::addr_of!(HC_FBPITCH) as usize as u64);
+    f("HC_Print", HC_Print as *const () as usize as u64);
+    f("HC_Putc", HC_Putc as *const () as usize as u64);
+    f("HC_Cls", HC_Cls as *const () as usize as u64);
+    f("HC_Beep", HC_Beep as *const () as usize as u64);
+    f("HC_Snd", HC_Snd as *const () as usize as u64);
+    f("HC_Sleep", HC_Sleep as *const () as usize as u64);
+    f("HC_KEY", HC_KEY as *const () as usize as u64);
+    f("HC_WaitKey", HC_WaitKey as *const () as usize as u64);
+    f("HC_Dir", HC_Dir as *const () as usize as u64);
+    f("HC_Type", HC_Type as *const () as usize as u64);
+    f("HC_Snake", HC_Snake as *const () as usize as u64);
+    f("HC_Life", HC_Life as *const () as usize as u64);
+    f("HC_Lines", HC_Lines as *const () as usize as u64);
+    f("HC_Pixel", HC_Pixel as *const () as usize as u64);
+    f("HC_Fill", HC_Fill as *const () as usize as u64);
+    f("HC_Glyph", HC_Glyph as *const () as usize as u64);
 }
 
 #[unsafe(no_mangle)]

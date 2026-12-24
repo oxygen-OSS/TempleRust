@@ -1,12 +1,13 @@
-//! Loader for AOT-compiled HolyC programs.
-//!
-//! The host compiler `hcc/` turns `apps/*.HC` into flat TempleOS-style `.BIN`
-//! blobs (header + code + data, no linker, no relocations: code is generated
-//! for its load address). build.sh embeds the blobs into the kernel through
-//! `build/hcapps_data.rs`; `Run Name;` copies one into low memory and calls
-//! its entry point — ring 0, single address space, exactly like TempleOS.
+//! In-OS HolyC compiler and application launcher. Source apps are embedded
+//! from `apps/*.HC` and compiled only when Run/Hcc is invoked inside TempleRust.
 
 use crate::term;
+
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+
+#[path = "../hcc/src/main.rs"]
+mod hcc;
 
 /// hcc emits code assuming this load base. The bootloader identity-maps the
 /// low 4 GiB with 2 MiB pages, so 0x200000 is directly executable.
@@ -19,8 +20,26 @@ const HDR_MAGIC: u32 = 0x3130_4348;
 // comment on a macro invocation is flagged unused by rustdoc).
 include!("../build/hcapps_data.rs");
 
-fn find_blob(name: &str) -> Option<&'static [u8]> {
-    let name = name.trim();
+/// Copy embedded source apps into C:/Apps so they are visible and compilable
+/// through the same VFS paths as the built-in HolyC files.
+pub fn install_sources() {
+    for (stem, bytes) in APPS {
+        let Ok(source) = core::str::from_utf8(bytes) else { continue };
+        let name = alloc::format!("{stem}.HC");
+        crate::vfs::add_file("C:/Apps", &name, source);
+    }
+}
+
+fn find_source(name: &str) -> Option<&'static [u8]> {
+    let name = name.trim().rsplit('/').next().unwrap_or(name.trim());
+    let name = if name
+        .get(name.len().saturating_sub(3)..)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(".HC"))
+    {
+        &name[..name.len() - 3]
+    } else {
+        name
+    };
     if name.is_empty() {
         return None;
     }
@@ -33,30 +52,51 @@ fn find_blob(name: &str) -> Option<&'static [u8]> {
 }
 
 pub fn lookup(name: &str) -> bool {
-    find_blob(name).is_some()
+    crate::vfs::read_file_bytes(&compiled_path(name)).is_some()
 }
 
 fn list() {
-    if APPS.is_empty() {
-        term::set_fg(term::DARK_GRAY);
-        term::print_str("  no HolyC apps embedded (put .HC files in apps/)\n");
-        term::set_fg(term::theme_fg());
-        return;
-    }
-    for (stem, blob) in APPS {
+    let mut found = false;
+    for i in 0..crate::vfs::entries_count() {
+        let Some(entry) = crate::vfs::get_entry(i) else { continue };
+        if !entry.path_str().eq_ignore_ascii_case("C:/Apps")
+            || !entry.name_str().to_ascii_uppercase().ends_with(".BIN")
+        {
+            continue;
+        }
+        found = true;
+        let name = &entry.name_str()[..entry.name_len.saturating_sub(4)];
         term::set_fg(term::LIGHT_GREEN);
-        term::print_str(stem);
+        term::print_str(name);
         term::set_fg(term::DARK_GRAY);
-        for _ in 0..(12usize.saturating_sub(stem.len())) {
+        for _ in 0..(12usize.saturating_sub(name.len())) {
             term::print_str(" ");
         }
         term::set_fg(term::theme_fg());
-        term::print_num(blob.len() as i64);
+        term::print_num(entry.size as i64);
         term::print_str(" bytes\n");
+    }
+    if !found {
+        term::set_fg(term::DARK_GRAY);
+        term::print_str("  no compiled HolyC apps; use Hcc(\"file.HC\"); first\n");
+        term::set_fg(term::theme_fg());
     }
 }
 
-/// `Run;` lists apps, `Run Name;` loads and executes one.
+fn compiled_path(name: &str) -> alloc::string::String {
+    let stem = name.trim().rsplit('/').next().unwrap_or(name.trim());
+    let stem = [".HC", ".BIN"]
+        .iter()
+        .find_map(|ext| {
+            stem.get(stem.len().saturating_sub(ext.len())..)
+                .filter(|tail| tail.eq_ignore_ascii_case(ext))
+                .map(|_| &stem[..stem.len() - ext.len()])
+        })
+        .unwrap_or(stem);
+    alloc::format!("C:/Apps/{stem}.BIN")
+}
+
+/// `Run;` lists compiled apps. `Run Name;` executes an app compiled by Hcc.
 pub fn cmd_run(arg: &str) {
     let arg = arg.trim();
     if arg.is_empty() {
@@ -64,13 +104,14 @@ pub fn cmd_run(arg: &str) {
         return;
     }
 
-    let blob = match find_blob(arg) {
+    let path = compiled_path(arg);
+    let blob = match crate::vfs::read_file_bytes(&path) {
         Some(b) => b,
         None => {
             term::set_fg(term::LIGHT_RED);
-            term::print_str("no such HolyC app: ");
+            term::print_str("app is not compiled: ");
             term::print_str(arg);
-            term::print_str(" (Run; for the list)\n");
+            term::print_str("; compile it first with Hcc(\"file.HC\");\n");
             term::set_fg(term::theme_fg());
             return;
         }
@@ -86,28 +127,123 @@ pub fn cmd_run(arg: &str) {
     let entry_off = u32::from_le_bytes([blob[4], blob[5], blob[6], blob[7]]);
     let total_len = u32::from_le_bytes([blob[8], blob[9], blob[10], blob[11]]);
     let data_off = u32::from_le_bytes([blob[12], blob[13], blob[14], blob[15]]);
-
-    if magic != HDR_MAGIC
-        || total_len != blob.len() as u32
-        || data_off < 16
-        || data_off > total_len
-        || entry_off < 16
-        || entry_off >= data_off
+    if magic != HDR_MAGIC || total_len as usize != blob.len() || data_off < 16
+        || data_off > total_len || entry_off < 16 || entry_off >= data_off
     {
         term::set_fg(term::LIGHT_RED);
         term::print_str("Run: bad HC01 header\n");
         term::set_fg(term::theme_fg());
         return;
     }
-
     unsafe {
-        // Copy code + data (string literals, zero-init globals) into place.
         core::ptr::copy_nonoverlapping(blob.as_ptr(), PROG_BASE as *mut u8, blob.len());
-        let entry: extern "C" fn() -> i64 =
-            core::mem::transmute(PROG_BASE + entry_off as usize);
+        let entry: extern "C" fn() -> i64 = core::mem::transmute(PROG_BASE + entry_off as usize);
         entry();
     }
-
-    // Restore the WM-composited cell surface after the app touched the framebuffer.
     term::repaint();
+}
+
+/// `Hcc("path.HC");` compiles HolyC source inside the OS and stores the HC01
+/// executable in C:/Apps. `Run Name;` runs that compiled file later.
+pub fn cmd_hcc(arg: &str) {
+    let arg = arg.trim();
+    if arg.is_empty() {
+        term::set_fg(term::LIGHT_RED);
+        term::print_str("usage: Hcc(\"file.HC\");\n");
+        term::set_fg(term::theme_fg());
+        return;
+    }
+    let (parent, name) = crate::vfs::resolve_path(arg);
+    let embedded = if parent.as_str().eq_ignore_ascii_case("C:/Apps") {
+        find_source(name.as_str()).and_then(|bytes| core::str::from_utf8(bytes).ok())
+    } else {
+        None
+    };
+    let Some(src) = crate::vfs::read_file(arg).or(embedded) else {
+        term::set_fg(term::LIGHT_RED);
+        term::print_str("Hcc: file not found: ");
+        term::print_str(arg);
+        term::newline();
+        term::set_fg(term::theme_fg());
+        return;
+    };
+
+    compile_store(&src, arg);
+}
+
+fn compile_store(src: &str, filename: &str) {
+    // Clear any stale arena data from a previous run before compiling.
+    crate::reset_arena();
+
+    let res = {
+        let mut api: BTreeMap<String, u64> = BTreeMap::new();
+        crate::hcapi::api_for_each(|name, addr| {
+            api.insert(String::from(name), addr);
+        });
+        let mut loader = |inc: &str, _from: &str| -> Option<String> {
+            crate::vfs::read_file(inc).map(String::from)
+        };
+        hcc::compile(src.as_bytes(), filename, &mut loader, &api)
+    };
+
+    match res {
+        Ok(blob) => {
+            if blob.len() < 16 || blob.len() > 0x20_0000 {
+                term::set_fg(term::LIGHT_RED);
+                term::print_str("Hcc: bad blob size\n");
+                term::set_fg(term::theme_fg());
+                drop(blob);
+                crate::reset_arena();
+                return;
+            }
+            let magic = u32::from_le_bytes([blob[0], blob[1], blob[2], blob[3]]);
+            let entry_off = u32::from_le_bytes([blob[4], blob[5], blob[6], blob[7]]);
+            let total_len = u32::from_le_bytes([blob[8], blob[9], blob[10], blob[11]]);
+            let data_off = u32::from_le_bytes([blob[12], blob[13], blob[14], blob[15]]);
+            if magic != HDR_MAGIC
+                || total_len as usize != blob.len()
+                || data_off < 16
+                || data_off > total_len
+                || entry_off < 16
+                || entry_off >= data_off
+            {
+                term::set_fg(term::LIGHT_RED);
+                term::print_str("Hcc: internal bad HC01 header\n");
+                term::set_fg(term::theme_fg());
+                drop(blob);
+                crate::reset_arena();
+                return;
+            }
+            let path = compiled_path(filename);
+            let out_name = path.rsplit('/').next().unwrap_or("Program.BIN");
+            if !crate::vfs::add_file_bytes("C:/Apps", out_name, &blob) {
+                term::set_fg(term::LIGHT_RED);
+                term::print_str("Hcc: compiled app is too large or C:/Apps is full\n");
+                term::set_fg(term::theme_fg());
+                drop(blob);
+                crate::reset_arena();
+                return;
+            }
+            drop(blob);
+            crate::reset_arena();
+            term::set_fg(term::LIGHT_GREEN);
+            term::print_str("Compiled to ");
+            term::print_str(&path);
+            term::print_str("; run with Run ");
+            term::print_str(&out_name[..out_name.len().saturating_sub(4)]);
+            term::print_str(";\n");
+            term::set_fg(term::theme_fg());
+        }
+        Err(e) => {
+            term::set_fg(term::LIGHT_RED);
+            term::print_str("Hcc: ");
+            term::print_str(&e.msg);
+            term::print_str(" (line ");
+            term::print_num(e.line as i64);
+            term::print_str(")\n");
+            term::set_fg(term::theme_fg());
+            drop(e);
+            crate::reset_arena();
+        }
+    }
 }

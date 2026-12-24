@@ -10,6 +10,8 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 mod calc_gui;
 mod doldoc;
 mod editor;
@@ -32,8 +34,52 @@ mod vfs;
 mod vga;
 mod wm;
 
+use core::alloc::{GlobalAlloc, Layout};
 use core::ffi::{c_char, c_int, c_void};
 use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+// The in-OS HolyC compiler uses the `alloc` crate. A bump arena in otherwise
+// unused low RAM (4 MiB..12 MiB) backs Vec/String/BTreeMap; it is reset after
+// each compilation, since the compiler retains nothing between runs.
+const ARENA_START: usize = 0x40_0000;
+const ARENA_SIZE: usize = 8 * 1024 * 1024;
+
+struct BumpAlloc;
+static ARENA_CUR: AtomicUsize = AtomicUsize::new(ARENA_START);
+
+unsafe impl GlobalAlloc for BumpAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let align = layout.align().max(1);
+        let size = layout.size();
+        let mut cur = ARENA_CUR.load(Ordering::Relaxed);
+        loop {
+            let Some(a) = cur.checked_add(align - 1).map(|v| v & !(align - 1)) else {
+                return core::ptr::null_mut();
+            };
+            let Some(end) = a.checked_add(size) else {
+                return core::ptr::null_mut();
+            };
+            if end > ARENA_START + ARENA_SIZE {
+                return core::ptr::null_mut();
+            }
+            match ARENA_CUR.compare_exchange_weak(cur, end, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return a as *mut u8,
+                Err(now) => cur = now,
+            }
+        }
+    }
+    unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
+}
+
+#[global_allocator]
+static ALLOCATOR: BumpAlloc = BumpAlloc;
+
+/// Release every compiler allocation. Call only when no arena-backed values
+/// (Vec/String/Box) are still live.
+pub fn reset_arena() {
+    ARENA_CUR.store(ARENA_START, Ordering::Relaxed);
+}
 
 /// Written by stage 2 at physical address 0x5000 before the jump to
 /// long mode. See boot/stage2.S.
@@ -86,6 +132,7 @@ pub extern "C" fn _start() -> ! {
     fb::init();
     hcapi::init_env();
     vfs::init();
+    hcapps::install_sources();
     mouse::init();
     // device bring-up above does synchronous controller exchanges; with
     // IF on from here on, IRQ1 delivers into the keyboard ring; the mouse
@@ -176,6 +223,10 @@ pub unsafe extern "C" fn strlen(s: *const c_char) -> usize {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_eh_personality() {}
+
+// liballoc's panic-unwind glue references this even with panic=abort.
+#[unsafe(no_mangle)]
+pub extern "C" fn _Unwind_Resume() {}
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {

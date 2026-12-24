@@ -13,6 +13,6 @@ panic = "abort"
 
 [profile.release]
 panic = "abort"
-opt-level = 2
+opt-level = "z"
 codegen-units = 1
-lto = false
+lto = true

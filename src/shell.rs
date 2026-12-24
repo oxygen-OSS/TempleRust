@@ -334,6 +334,8 @@ pub fn execute(line: &[u8]) {
         reboot();
     } else if cmd.eq_ignore_ascii_case("HALT") {
         halt();
+    } else if cmd.eq_ignore_ascii_case("HCC") {
+        crate::hcapps::cmd_hcc(arg);
     } else if cmd.eq_ignore_ascii_case("RUN") {
         crate::hcapps::cmd_run(arg);
     } else if crate::hcapps::lookup(cmd) {
@@ -1088,7 +1090,7 @@ pub fn snake() {
     term::put_at_colored(food.0, food.1, b'*', term::LIGHT_RED, bg);
 
     let mut dir = Dir::Right;
-    let mut pending = Dir::Right;
+    let mut pending = dir;
     let mut score = 0i64;
     term::draw_text_at_colored(1, term::app_status_row(), "SNAKE  score ", term::YELLOW, term::DARK_GRAY);
     draw_num_at(14, term::app_status_row(), score, term::YELLOW, term::DARK_GRAY);
@@ -1097,11 +1099,30 @@ pub fn snake() {
     loop {
         while let Some(key) = keyboard::poll() {
             match key {
-                Key::Up if dir != Dir::Down => pending = Dir::Up,
-                Key::Down if dir != Dir::Up => pending = Dir::Down,
-                Key::Left if dir != Dir::Right => pending = Dir::Left,
-                Key::Right if dir != Dir::Left => pending = Dir::Right,
-                Key::Esc | Key::Char(b'q') | Key::Char(b'Q') => return game_over(score, true),
+                Key::Up | Key::Char(b'w') | Key::Char(b'W')
+                    if dir != Dir::Down && pending != Dir::Down =>
+                {
+                    pending = Dir::Up
+                }
+                Key::Down | Key::Char(b's') | Key::Char(b'S')
+                    if dir != Dir::Up && pending != Dir::Up =>
+                {
+                    pending = Dir::Down
+                }
+                Key::Left | Key::Char(b'a') | Key::Char(b'A')
+                    if dir != Dir::Right && pending != Dir::Right =>
+                {
+                    pending = Dir::Left
+                }
+                Key::Right | Key::Char(b'd') | Key::Char(b'D')
+                    if dir != Dir::Left && pending != Dir::Left =>
+                {
+                    pending = Dir::Right
+                }
+                Key::Esc | Key::Char(b'q') | Key::Char(b'Q') => {
+                    term::clear();
+                    return;
+                }
                 _ => {}
             }
         }
@@ -1120,7 +1141,7 @@ pub fn snake() {
         }
 
         if nx < SX0 || nx > sx1 || ny < SY0 || ny > sy1 {
-            return game_over(score, false);
+            return game_over(score);
         }
         let mut hit = false;
         unsafe {
@@ -1132,7 +1153,7 @@ pub fn snake() {
             }
         }
         if hit {
-            return game_over(score, false);
+            return game_over(score);
         }
 
         let ate = nx == food.0 && ny == food.1;
@@ -1153,7 +1174,7 @@ pub fn snake() {
             SNAKE_Y[0] = ny as u8;
             if ate {
                 if len + 1 >= MAX_SNAKE {
-                    return game_over(score, false);
+                    return game_over(score);
                 }
                 len += 1;
             }
@@ -1176,17 +1197,25 @@ pub fn snake() {
     }
 }
 
-fn game_over(score: i64, quit: bool) {
+fn game_over(score: i64) {
     sound::beep(200, 200, tsc_per_ms());
     let y = (term::APP_CONTENT_TOP + term::app_content_bottom()) / 2;
-    let msg = if quit { "BYE" } else { "GAME OVER" };
+    let msg = "GAME OVER";
     let x = (term::cols().saturating_sub(msg.len())) / 2;
     let bg = term::theme_bg();
     term::draw_text_at_colored(x, y, msg, term::LIGHT_RED, bg);
-    term::draw_text_at_colored(x - 3, y + 1, "score", term::theme_fg(), bg);
-    draw_num_at(x + 3, y + 1, score, term::YELLOW, bg);
-    term::draw_text_at_colored(x - 8, y + 3, "press any key to return", term::DARK_GRAY, bg);
-    wait_key();
+    term::draw_text_at_colored(x.saturating_sub(3), y + 1, "score", term::theme_fg(), bg);
+    draw_num_at(x.saturating_add(3), y + 1, score, term::YELLOW, bg);
+    term::draw_text_at_colored(
+        x.saturating_sub(8),
+        y + 3,
+        "returning to terminal...",
+        term::DARK_GRAY,
+        bg,
+    );
+    // Keep the result visible briefly, then return automatically. A queued key
+    // ends the PIT sleep early through sleep_ms's interruptible wait.
+    sleep_ms(1500);
     term::clear();
 }
 

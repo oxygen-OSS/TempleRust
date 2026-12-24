@@ -121,86 +121,90 @@ fn map(sc: u8, shift: bool) -> Option<u8> {
 }
 
 pub fn poll() -> Option<Key> {
-    let sc = crate::int::kb_pop()?;
-    unsafe {
-        let p = st();
+    loop {
+        let sc = crate::int::kb_pop()?;
+        unsafe {
+            let p = st();
 
-        if sc == 0xe0 {
-            (*p).extended = true;
-            return None;
-        }
-        if sc == 0xe1 {
-            return None; // pause key, eat it
-        }
-        let ext = (*p).extended;
-        (*p).extended = false;
+            if sc == 0xe0 {
+                (*p).extended = true;
+                continue;
+            }
+            if sc == 0xe1 {
+                continue; // pause key, eat it
+            }
+            let ext = (*p).extended;
+            (*p).extended = false;
 
-        if sc & 0x80 != 0 {
-            let make = sc & 0x7f;
-            if make == 0x2a || make == 0x36 {
-                (*p).shift = false;
-            } else if make == 0x1d {
-                (*p).ctrl = false;
-            } else if make == 0x38 {
-                (*p).alt = false;
+            if sc & 0x80 != 0 {
+                let make = sc & 0x7f;
+                if make == 0x2a || make == 0x36 {
+                    (*p).shift = false;
+                } else if make == 0x1d {
+                    (*p).ctrl = false;
+                } else if make == 0x38 {
+                    (*p).alt = false;
+                }
+                continue;
             }
-            return None;
-        }
 
-        match sc {
-            0x2a | 0x36 => {
-                (*p).shift = true;
-                return None;
+            match sc {
+                0x2a | 0x36 => {
+                    (*p).shift = true;
+                    continue;
+                }
+                0x1d => {
+                    (*p).ctrl = true;
+                    continue;
+                }
+                0x38 => {
+                    (*p).alt = true;
+                    continue;
+                }
+                0x3a => {
+                    (*p).caps = !(*p).caps;
+                    continue;
+                }
+                0x1c => return Some(Key::Enter),
+                0x0e => return Some(Key::Backspace),
+                0x0f => return Some(Key::Tab),
+                0x01 => return Some(Key::Esc),
+                0x3b..=0x44 => return Some(Key::F(sc - 0x3b + 1)),
+                0x57 => return Some(Key::F(11)),
+                0x58 => return Some(Key::F(12)),
+                _ => {}
             }
-            0x1d => {
-                (*p).ctrl = true;
-                return None;
-            }
-            0x38 => {
-                (*p).alt = true;
-                return None;
-            }
-            0x3a => {
-                (*p).caps = !(*p).caps;
-                return None;
-            }
-            0x1c => return Some(Key::Enter),
-            0x0e => return Some(Key::Backspace),
-            0x0f => return Some(Key::Tab),
-            0x01 => return Some(Key::Esc),
-            0x3b..=0x44 => return Some(Key::F(sc - 0x3b + 1)),
-            0x57 => return Some(Key::F(11)),
-            0x58 => return Some(Key::F(12)),
-            _ => {}
-        }
 
-        if ext {
-            return match sc {
-                0x48 => Some(Key::Up),
-                0x50 => Some(Key::Down),
-                0x4b => Some(Key::Left),
-                0x4d => Some(Key::Right),
-                0x47 => Some(Key::Home),
-                0x4f => Some(Key::End),
-                0x49 => Some(Key::PageUp),
-                0x51 => Some(Key::PageDown),
-                0x53 => Some(Key::Delete),
-                _ => None,
+            if ext {
+                match sc {
+                    0x48 => return Some(Key::Up),
+                    0x50 => return Some(Key::Down),
+                    0x4b => return Some(Key::Left),
+                    0x4d => return Some(Key::Right),
+                    0x47 => return Some(Key::Home),
+                    0x4f => return Some(Key::End),
+                    0x49 => return Some(Key::PageUp),
+                    0x51 => return Some(Key::PageDown),
+                    0x53 => return Some(Key::Delete),
+                    _ => continue,
+                }
+            }
+
+            let Some(mut c) = map(sc, (*p).shift) else {
+                continue;
             };
-        }
-
-        let mut c = map(sc, (*p).shift)?;
-        if (*p).ctrl {
-            let lower = c.to_ascii_lowercase();
-            return Some(Key::Ctrl(lower));
-        }
-        if (*p).caps {
-            if c.is_ascii_lowercase() {
-                c = c.to_ascii_uppercase();
-            } else if c.is_ascii_uppercase() {
-                c = c.to_ascii_lowercase();
+            if (*p).ctrl {
+                let lower = c.to_ascii_lowercase();
+                return Some(Key::Ctrl(lower));
             }
+            if (*p).caps {
+                if c.is_ascii_lowercase() {
+                    c = c.to_ascii_uppercase();
+                } else if c.is_ascii_uppercase() {
+                    c = c.to_ascii_lowercase();
+                }
+            }
+            return Some(Key::Char(c));
         }
-        Some(Key::Char(c))
     }
 }

@@ -20,12 +20,13 @@ I64 Main() {
     I64 h;
     I64 step;
     I64 key;
-    I64 d;
 
     w = FBW;
     h = FBH;
     Print("plasma %d x %d\n", w, h);
-    step = 4;
+    // Keep each frame responsive: poll between scan lines, not after all
+    // 19,200 fill calls have completed.
+    step = 8;
     t = 0;
     while (1) {
         for (y = 0; y < h; y += step) {
@@ -36,13 +37,12 @@ I64 Main() {
                 v = (v + 768) & 15; // fold to a 16 color palette index
                 Fill(x, y, step, step, v);
             }
+            key = Key;
+            if (key != -1) goto finished;
         }
         t++;
-        key = Key;
-        if (key != -1) {
-            break;
-        }
     }
+finished:
     Print("plasma: %d frames then bye\n", t);
     return 0;
 }

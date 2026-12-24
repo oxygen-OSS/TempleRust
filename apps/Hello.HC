@@ -1,6 +1,5 @@
-// Hello.HC — first HolyC app for the Rust-TempleOS AOT compiler.
+// Hello.HC — HolyC app compiled in TempleRust.
 //
-// Compile: hcc Hello.HC hello.bin --api build/kernel_api.nm
 // Run:     Run Hello;   (or just: Hello;)
 //
 // Exercises: calls, globals, locals, pointers, indexing, formats.
@@ -16,7 +15,7 @@ I64 Main() {
     U8 *p;
     U64 i;
 
-    Greet("HolyC-AOT");
+    Greet("HolyC-in-OS");
     Print("fb is %d x %d at %x\n", FBW, FBH, FBADDR);
 
     Visits += 1; // compound assignment on a global

@@ -124,10 +124,17 @@ $FG,LTGREEN$Key Differences from C:$FG,WHITE$\n\
     $FG,YELLOW$Dir;       $FG,DKGRAY$// equivalent to Dir();$FG,WHITE$\n\
 * Statements at the shell prompt are JIT-compiled directly:\n\
     $FG,YELLOW$Type(\"Charter.DD\");$FG,WHITE$\n\
-* App sources in apps/*.HC are AOT-compiled off-line (host tool hcc/)\n\
-  into flat .BIN blobs embedded in the kernel; run with Run Hello;.\n\
+* In-OS HolyC compiler: $FG,YELLOW$Hcc(\"C:/Apps/Hello.HC\");$FG,WHITE$ compiles\n\
+  source and stores a runnable .BIN in C:/Apps.\n\
+* Preprocessor: #include \"file\", #define, #undef, #if/#ifdef/#ifndef/#else/#endif.\n\
+* Structured statements: if/else, for, while, do/while, switch (ranges with\n\
+  case a...b), goto labels, break/continue.\n\
+* Types and operators: U0/U8/U16/U32/U64/I8..I64, Bool, pointers, arrays,\n\
+  sizeof(), postfix casts, default args, omitted args, chained comparisons,\n\
+  power, &&/||, string statements (\"text\", args;) and char literals.\n\
+* App source files in apps/*.HC are embedded as text; compile with Hcc(\"Hello.HC\");\n\
+  then run the compiled program with Run Hello;.\n\
 * All commands use forward slashes for paths: $FG,YELLOW$C:/Doc$FG,WHITE$\n\
-* Dynamic typing and default function arguments are standard.\n\
 * Ring 0 access: in/out hardware instructions and direct memory access.\n",
     );
 
@@ -161,9 +168,10 @@ $FG,LTGREEN$System & Diagnostics:$FG,WHITE$\n\
   $FG,YELLOW$Reboot; / Halt; $FG,WHITE$Reboot, or power off via ACPI (S5)\n\n\
 $FG,LTGREEN$Command Line:$FG,WHITE$\n\
   $FG,YELLOW$<Up>/<Down>     $FG,WHITE$Recall previous/next command from history\n\
-$FG,LTGREEN$Compiled HolyC Apps (AOT):$FG,WHITE$\n\
-  $FG,YELLOW$Run;$FG,WHITE$            List AOT-compiled HolyC apps with sizes\n\
-  $FG,YELLOW$Run Name;$FG,WHITE$       Load and run a compiled app in ring 0 (Run Hello;)\n\
+  $FG,YELLOW$Hcc(\"file.HC\"); $FG,WHITE$Compile a .HC file to C:/Apps/file.BIN\n\
+$FG,LTGREEN$HolyC Apps:$FG,WHITE$\n\
+  $FG,YELLOW$Run;$FG,WHITE$            List compiled HolyC apps\n\
+  $FG,YELLOW$Run Name;$FG,WHITE$       Run a previously compiled app (Run Hello;)\n\
   $FG,YELLOW$Name;$FG,WHITE$          Bare app name is shorthand (Hello; Plasma;)\n\n\
 $FG,LTGREEN$Demos & Games:$FG,WHITE$\n\
   $FG,YELLOW$Snake;          $FG,WHITE$Play classic snake game\n\
@@ -213,6 +221,97 @@ U0 PlayOdeToJoy()\n\
 {\n\
     \"Playing Ode to Joy on PC speaker...\\n\";\n\
     Play(\"O4 L4 E E F G G F E D C C D E E. D8 D2\");\n\
+}\n",
+    );
+
+    add_file(
+        "C:/Apps",
+        "Const.HC",
+        "// Compile with Hcc(\"C:/Apps/Const.HC\"); then Run Const;\n\
+#define MAGIC 42\n\
+#define EXTRA 7\n\
+I64 Main() {\n\
+    \"Const.HC ran successfully.\\n\";\n\
+    Print(\"MAGIC = %d\\nEXTRA = %d\\nMAGIC + EXTRA = %d\\n\", MAGIC, EXTRA, MAGIC + EXTRA);\n\
+    return 0;\n\
+}\n",
+    );
+
+    add_file(
+        "C:/Apps",
+        "Const.HH",
+        "// Shared constants for in-OS HolyC programs.\n\
+#define MAGIC 42\n\
+#define EXTRA 7\n",
+    );
+
+    add_file(
+        "C:/Apps",
+        "Hello.HC",
+        "// Compile inside TempleRust with Hcc(\"C:/Apps/Hello.HC\");\n\
+U64 Visits;\n\
+U0 Greet(U8 *who) {\n\
+    Print(\"Hello, %s!\\n\", who);\n\
+}\n\
+I64 Main() {\n\
+    U8 buf[24];\n\
+    U8 *p;\n\
+    U64 i;\n\
+    Greet(\"HolyC-in-OS\");\n\
+    Print(\"fb is %d x %d at %x\\n\", FBW, FBH, FBADDR);\n\
+    p = buf;\n\
+    Visits += 1;\n\
+    Print(\"Visits: %d\\n\", Visits);\n\
+    for (i = 0; i < 12; i++) p[i] = 'A' + i;\n\
+    p[12] = 0;\n\
+    Print(\"buf: %s\\n\", buf);\n\
+    Print(\"chars %c%c digits %d hex %x %X\\n\", 'X', 'Y', 42, 0xABCDEF, 255);\n\
+    \"bare string statements call Print for you\\n\";\n\
+    Snd(440);\n\
+    Sleep(200);\n\
+    Print(\"bye!\\n\");\n\
+    return 0;\n\
+}\n",
+    );
+
+    add_file(
+        "C:/Apps",
+        "Features.HC",
+        "// Feature tour: #include/#define, defaults, do/while, switch,\n\
+// goto, sizeof, chained comparisons, Bool and string statements.\n\
+#include \"C:/Apps/Const.HH\"\n\
+I64 Add(I64 a = 1, I64 b = 2) { return a + b; }\n\
+I64 Main() {\n\
+    I64 i;\n\
+    I64 j;\n\
+    Bool flag;\n\
+    flag = TRUE;\n\
+    \"sizeof U8=%d U64=%d ptr=%d\\n\", sizeof(U8), sizeof(U64), sizeof(U8*);\n\
+    Print(\"defaults %d %d %d magic=%d\\n\", Add(), Add(5), Add(, 5), MAGIC + EXTRA);\n\
+    i = 0;\n\
+    do {\n\
+        i++;\n\
+    } while (i < 3);\n\
+    Print(\"dowhile i=%d flag=%d boolsize=%d\\n\", i, flag, sizeof(Bool));\n\
+    for (j = 0; j < 26; j++) {\n\
+        if (1 < j && j < 4) Print(\"chain %d\\n\", j);\n\
+    }\n\
+    switch (i) {\n\
+    case 1...2:\n\
+        \"range 1..2\\n\";\n\
+        break;\n\
+    case 3:\n\
+        \"case 3\\n\";\n\
+        break;\n\
+    default:\n\
+        \"other\\n\";\n\
+    }\n\
+    j = 0;\n\
+again:\n\
+    j++;\n\
+    if (j < 2) goto again;\n\
+    Print(\"gotoloop j=%d\\n\", j);\n\
+    return 0;\n\
 }\n",
     );
 }
@@ -291,6 +390,35 @@ pub fn add_file(parent: &str, name: &str, content: &str) -> bool {
     true
 }
 
+/// Store an opaque binary file without converting its bytes to UTF-8.
+pub fn add_file_bytes(parent: &str, name: &str, bytes: &[u8]) -> bool {
+    if bytes.len() > MAX_FILE_SIZE || name.len() > MAX_NAME || parent.len() > MAX_PATH {
+        return false;
+    }
+    let v = unsafe { &mut *vfs() };
+    if let Some(idx) = find_entry(parent, name) {
+        let entry = &mut v.entries[idx];
+        entry.data[..bytes.len()].copy_from_slice(bytes);
+        entry.size = bytes.len();
+        entry.ftype = FileType::File;
+        return true;
+    }
+    if v.count >= MAX_FILES {
+        return false;
+    }
+    let mut entry = VfsEntry::empty();
+    entry.ftype = FileType::File;
+    entry.name[..name.len()].copy_from_slice(name.as_bytes());
+    entry.name_len = name.len();
+    entry.path[..parent.len()].copy_from_slice(parent.as_bytes());
+    entry.path_len = parent.len();
+    entry.data[..bytes.len()].copy_from_slice(bytes);
+    entry.size = bytes.len();
+    v.entries[v.count] = entry;
+    v.count += 1;
+    true
+}
+
 pub fn entries_count() -> usize {
     unsafe { (*vfs()).count }
 }
@@ -328,6 +456,21 @@ pub fn read_file(path: &str) -> Option<&'static str> {
             && e.name_str().eq_ignore_ascii_case(name.as_str())
         {
             return Some(e.content_str());
+        }
+    }
+    None
+}
+
+pub fn read_file_bytes(path: &str) -> Option<&'static [u8]> {
+    let (parent, name) = resolve_path(path);
+    let v = unsafe { &*vfs() };
+    for i in 0..v.count {
+        let e = &v.entries[i];
+        if e.ftype == FileType::File
+            && e.path_str().eq_ignore_ascii_case(parent.as_str())
+            && e.name_str().eq_ignore_ascii_case(name.as_str())
+        {
+            return Some(&e.data[..e.size]);
         }
     }
     None
